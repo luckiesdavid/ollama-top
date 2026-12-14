@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ollama-top
+Comment=Live-Token-Raten von Ollama anzeigen
+Exec=gnome-terminal --title=ollama-top --geometry=66x26 -- python3 /home/lenovo/projects/ollama-top/ollama-top.py
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;

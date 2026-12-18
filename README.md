@@ -1,12 +1,13 @@
 # ollama-top
 
 Live-Anzeige der **echten** Performance von Ollama im Terminal: Token-Raten pro paralleler Anfrage,
-RAM- und GPU-Auslastung sowie der Preis, den dieselben Tokens bei einem Cloud-API-Anbieter kosten würden –
+RAM-, Netzwerk- und GPU-Auslastung sowie der Preis, den dieselben Tokens bei einem Cloud-API-Anbieter kosten würden –
 pro Anfrage, pro Stunde und für den ganzen Tag.
 
 ```
 qwen4:35b-a3b, qwen3.8:27b  20:32:15
 RAM ███████░░░░░░░░░  50.6/122 GB  42%  Modelle 41 GB
+NET ↓ 23.8 MiB/s  ↑ 579.8 KiB/s
 GPU  61 °C  Last  91 %    41 W   2509 MHz
 API $/1M In/Out: qwen4:35b 0.06/0.36 · qwen3.8:27b 0.5/3
 
@@ -58,6 +59,7 @@ Zusätzlich abgefragt werden:
 - `ollama ps` (alle 15 s): geladene Modelle und ihr Speicherbedarf
 - `nvidia-smi` (alle 2 s): GPU-Temperatur, Auslastung, Leistung, Takt
 - `/proc/meminfo`: RAM-Auslastung
+- `/proc/net/dev`: Netzwerk-Auslastung (Rx/Tx-Rate des Defaultroute-Interfaces, über ~4 s gemittelt)
 - `pgrep llama-server` (alle 15 s): laufende Runner mit Port, Modelldatei und Slot-Anzahl
   (`-np`, entspricht `OLLAMA_NUM_PARALLEL`)
 - `http://127.0.0.1:<port>/slots` jedes Runners (jede Sekunde): welche Task-Nummer auf welchem Slot läuft
@@ -91,6 +93,8 @@ zu jedem Zeitpunkt geladen waren. Eine Anfrage geht an den Runner mit passender 
 - **RAM:** belegt = Gesamt − verfügbar (Datei-Cache zählt nicht). Grün < 75 %, gelb < 90 %, sonst rot.
   „Modelle“ = Speicher der geladenen Modelle laut `ollama ps`. Beim GB10 teilen sich CPU und GPU
   den Speicher, daher ist das auch der für Modelle relevante Wert.
+- **NET:** ↓ Rx- und ↑ Tx-Rate des Interfaces mit der Defaultroute (sonst des fleißigsten
+  Nicht-Loopback-Interfaces), über ~4 s gemittelt.
 - **GPU:** Temperatur (grün < 70 °C, gelb < 85 °C, sonst rot), Auslastung, Leistung, Takt
 - **API $/1M In/Out:** hinterlegte Preise der geladenen Modelle in US-$ pro 1 Mio. Tokens (siehe unten)
 

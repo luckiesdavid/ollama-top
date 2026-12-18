@@ -7,6 +7,7 @@ Liest `journalctl -fu ollama` (ab Mitternacht) und zeigt pro Modell und Slot (pa
   - Summe aller Slots = Gesamtdurchsatz der Maschine
 und darunter die zuletzt abgeschlossenen Anfragen, jeweils mit dem Preis, den dieselben
 Tokens bei einem Cloud-API-Anbieter kosten würden (Preise in PRICES), plus die API-Kosten von heute.
+Dazu im Kopf: RAM-Auslastung, Netzwerk-Auslastung (Rx/Tx-Rate des Defaultroute-Interfaces) und GPU-Daten.
 
 Aufruf:  python3 ollama-top.py      (Strg+C beendet)
 """
@@ -383,6 +384,63 @@ def ram():
     return (m["MemTotal"] - m["MemAvailable"]) / 1048576, m["MemTotal"] / 1048576
 
 
+_net = {"t": 0.0, "prev": {}, "rx": 0.0, "tx": 0.0, "iface": None, "speed": -1}
+
+
+def _default_iface():
+    """Interface der Standardroute (darauf läuft der Ollama-Verkehr); None falls keine."""
+    try:
+        out = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True, timeout=3).stdout
+        m = re.search(r"\bdev (\S+)", out)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def net():
+    """(iface, Rx/s, Tx/s, Linkgeschw. Mbit/s): Differenz aus /proc/net/dev, geglättet über ~4 s (EMA).
+    Interface = Defaultroute-Interface, sonst das am stärksten beschäftigte Nicht-Loopback-Interface."""
+    now = time.time()
+    dt = now - _net["t"]
+    try:
+        cur = {}
+        with open("/proc/net/dev") as f:
+            next(f); next(f)  # Kopfzeilen
+            for l in f:
+                name, rest = l.split(":", 1)
+                v = rest.split()
+                cur[name.strip()] = (int(v[0]), int(v[8]))  # Rx-Bytes, Tx-Bytes
+    except Exception:
+        return None
+    if _net["iface"] not in cur:  # Interface verschwunden oder nie gesetzt ->Defaultroute, sonstfleißigstes
+        _net["iface"] = _default_iface() if _default_iface() in cur else \
+            max((k for k in cur if k != "lo"), key=lambda k: sum(cur[k]), default=None)
+        if _net["iface"]:
+            try:
+                _net["speed"] = int(open(f"/sys/class/net/{_net['iface']}/speed").read().strip())
+            except Exception:
+                _net["speed"] = -1
+    if not _net["iface"]:
+        return None
+    if dt > 0 and _net["prev"].get(_net["iface"]):
+        pb, pt = _net["prev"][_net["iface"]]
+        rb, tb = cur[_net["iface"]]
+        a = dt / (dt + 4.0)  # EMA, Zeitkonstante ~4 s -> ruhige Anzeige trotz 0,5-s-Rendern
+        _net["rx"] = _net["rx"] * (1 - a) + max(0, rb - pb) / dt * a if rb >= pb else 0.0
+        _net["tx"] = _net["tx"] * (1 - a) + max(0, tb - pt) / dt * a if tb >= pt else 0.0
+    _net["prev"] = cur
+    _net["t"] = now
+    return _net["iface"], _net["rx"], _net["tx"], _net["speed"]
+
+
+def rate_fmt(bps):
+    """Byte/s humansafelesbar: 812 B/s, 1.2 MiB/s, ..."""
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if bps < 1024 or unit == "GiB":
+            return f"{bps:.0f} {unit}/s" if unit == "B" else f"{bps:.1f} {unit}/s"
+        bps /= 1024.0
+
+
 def usd(x):
     return f"${x:.4f}" if x < 1 else f"${x:.2f}"
 
@@ -408,6 +466,10 @@ def render(model):
     pr = used / tot
     col = GRN if pr < 0.75 else YEL if pr < 0.9 else "\033[31m"
     o.append(f"RAM {col}{bar(pr, 16)}{RST} {used:5.1f}/{tot:.0f} GB {pr*100:3.0f}%  {DIM}Modelle {model_gb:.0f} GB{RST}")
+    n = net()
+    if n:
+        _, rx, tx, _ = n
+        o.append(f"NET {CYN}↓ {rate_fmt(rx)}{RST}  {CYN}↑ {rate_fmt(tx)}{RST}")
     g = gpu()
     if g:
         t, u, w, mhz = g

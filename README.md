@@ -4,6 +4,13 @@ Live-Anzeige der **echten** Performance von Ollama im Terminal: Token-Raten pro 
 RAM-, Netzwerk- und GPU-Auslastung sowie der Preis, den dieselben Tokens bei einem Cloud-API-Anbieter kosten würden –
 pro Anfrage, pro Stunde und für den ganzen Tag.
 
+## Weitere Monitor-Versionen
+
+- [`llm-top/`](./llm-top/README.md): gemeinsamer Monitor für Ollama und vLLM,
+  einschließlich Backend-Wechsel.
+- [`vllm-top/`](./vllm-top/README.md): eigenständige vLLM-Ansicht mit aggregierten
+  `/metrics`-Werten und EUR-Gegenwerten.
+
 ```
 qwen4:35b-a3b, qwen3.8:27b  20:32:15
 RAM ███████░░░░░░░░░  50.6/122 GB  42%  Modelle 41 GB

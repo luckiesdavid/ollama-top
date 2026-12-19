@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=llm-top
+Comment=Ollama- und vLLM-Token-Raten im Terminal anzeigen
+Exec=gnome-terminal --title=llm-top --geometry=80x28 -- python3 /home/lenovo/projects/llm-top/llm-top.py
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=vllm-top
+Comment=Live-Token-Raten von vLLM anzeigen
+Exec=gnome-terminal --title=vllm-top --geometry=80x28 -- python3 /home/lenovo/projects/vllm-top/vllm-top.py
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;

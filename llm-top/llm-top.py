@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""llm-top: ein Terminal-Monitor für Ollama und vLLM.
+
+Beispiele:
+    python3 llm-top.py
+    python3 llm-top.py --backend ollama
+    python3 llm-top.py --backend vllm --url http://127.0.0.1:8000
+    python3 llm-top.py --backend vllm --once
+    python3 llm-top.py switch ollama
+    python3 llm-top.py switch vllm
+"""
+import argparse
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+import llm_top_ollama as ollama
+import llm_top_vllm as vllm
+
+
+POLL_INTERVAL = 0.5
+OLLAMA_URL = "http://127.0.0.1:11434"
+SWITCH_DIR = os.environ.get(
+    "LLM_TOP_SWITCH_DIR", os.path.expanduser("~/projects/vllm"))
+SWITCH_SCRIPTS = {"ollama": "run_ollama", "vllm": "run_vllm"}
+
+
+def switch_backend(name):
+    """Den vorhandenen Backend-Wechsel ausführen und auf dessen Ergebnis warten."""
+    script = os.path.join(SWITCH_DIR, SWITCH_SCRIPTS[name])
+    if not os.path.isfile(script) or not os.access(script, os.X_OK):
+        raise RuntimeError(f"Wechsel-Skript nicht ausführbar: {script}")
+    print(
+        f"Backendwechsel zu {name}: der andere Server wird dabei gestoppt. "
+        "Das Skript wartet auf die Bereitschaft."
+    )
+    try:
+        result = subprocess.run([script], check=False)
+    except OSError as error:
+        raise RuntimeError(f"Wechsel-Skript konnte nicht gestartet werden: {error}") from error
+    if result.returncode:
+        raise RuntimeError(
+            f"Backendwechsel zu {name} fehlgeschlagen (Exit {result.returncode})."
+        )
+    return 0
+
+
+def vllm_reachable(url):
+    """Prüfen, ob die vLLM-Metrics-Schnittstelle erreichbar ist."""
+    headers = {}
+    api_key = os.environ.get("VLLM_API_KEY")
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    request = urllib.request.Request(url.rstrip("/") + "/metrics", headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=0.7) as response:
+            return 200 <= response.status < 400
+    except Exception:
+        return False
+
+
+def ollama_reachable():
+    """Ollama über API oder laufende llama-server-Prozesse erkennen."""
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=0.7):
+            return True
+    except Exception:
+        pass
+    try:
+        result = subprocess.run(
+            ["pgrep", "-a", "llama-server"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def detect_backend(url):
+    """Eindeutiges Backend erkennen; bei Mehrdeutigkeit nicht raten."""
+    vllm_found = vllm_reachable(url)
+    ollama_found = ollama_reachable()
+    if vllm_found and ollama_found:
+        raise RuntimeError(
+            "Ollama und vLLM sind beide erreichbar. Bitte --backend ollama "
+            "oder --backend vllm angeben."
+        )
+    if vllm_found:
+        return "vllm"
+    if ollama_found:
+        return "ollama"
+    raise RuntimeError(
+        "Kein erreichbares Ollama- oder vLLM-Backend gefunden. "
+        "Backend ausdrücklich mit --backend ollama oder --backend vllm wählen."
+    )
+
+
+def make_backend(name, url):
+    if name == "ollama":
+        return ollama.OllamaBackend()
+    if name == "vllm":
+        return vllm.VllmBackend(url)
+    raise ValueError(f"unbekanntes Backend: {name}")
+
+
+def run(backend, once=False):
+    """Einen Backend-Lebenszyklus mit gemeinsamer Terminalverwaltung ausführen."""
+    try:
+        backend.start()
+    except Exception as error:
+        try:
+            backend.close()
+        except Exception:
+            pass
+        print(f"llm-top: {error}", file=sys.stderr)
+        return 1
+
+    sys.stdout.write("\033[?25l\033[2J")
+    try:
+        while True:
+            backend.poll()
+            backend.render()
+            if once:
+                return 1 if backend.failed else 0
+            time.sleep(POLL_INTERVAL)
+    except KeyboardInterrupt:
+        return 0
+    except Exception as error:
+        sys.stdout.write(f"\nllm-top: {error}\n")
+        return 1
+    finally:
+        backend.close()
+        sys.stdout.write("\033[?25h\n")
+        sys.stdout.flush()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action", nargs="?", choices=("switch",),
+        help="Backend tatsächlich umschalten: switch ollama|vllm",
+    )
+    parser.add_argument(
+        "target", nargs="?", choices=("ollama", "vllm"),
+        help="Ziel des Backend-Wechsels",
+    )
+    parser.add_argument(
+        "--switch", dest="switch_option", choices=("ollama", "vllm"),
+        metavar="BACKEND", help="Backend umschalten (Alias für switch BACKEND)",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "ollama", "vllm"),
+        default=os.environ.get("LLM_TOP_BACKEND", "auto"),
+        help="Backend auswählen oder automatisch erkennen (Standard: auto)",
+    )
+    parser.add_argument(
+        "--url",
+        default=vllm.DEFAULT_URL,
+        help="vLLM-API-Basis-URL (oder VLLM_URL)",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="einmal abfragen, anzeigen und beenden",
+    )
+    args = parser.parse_args(argv)
+    target = args.switch_option
+    if args.action == "switch":
+        if target is not None or args.target is None:
+            parser.error("switch benötigt genau ein Ziel: ollama oder vllm")
+        target = args.target
+    elif args.target is not None:
+        parser.error("Das Ziel ist nur mit dem switch-Befehl erlaubt.")
+    if target is not None:
+        if args.once:
+            parser.error("--once ist bei einem Backendwechsel nicht erlaubt.")
+        try:
+            return switch_backend(target)
+        except RuntimeError as error:
+            parser.exit(1, f"llm-top: {error}\n")
+    try:
+        name = detect_backend(args.url) if args.backend == "auto" else args.backend
+        backend = make_backend(name, args.url)
+    except (RuntimeError, ValueError) as error:
+        parser.exit(1, f"llm-top: {error}\n")
+    return run(backend, once=args.once)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

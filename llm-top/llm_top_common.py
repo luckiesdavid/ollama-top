@@ -42,14 +42,23 @@ DIM, BOLD, GRN, YEL, CYN, RED, RST = (
     "\033[2m", "\033[1m", "\033[32m", "\033[33m", "\033[36m",
     "\033[31m", "\033[0m",
 )
+# Nach jedem Farb-Reset wieder dimmen, damit helle Standardtexte zurücktreten.
+DIM_RST = "\033[0m\033[2m"
+# Dunkelgrau bleibt auf verschiedenen Terminals gleichmäßiger gedimmt als DIM.
+HINT = "\033[90m"
+
+
+def subdued_frame(lines):
+    """Dimme einen kompletten Frame und entferne helle Fettdruck-Hervorhebungen."""
+    return [
+        DIM + line.replace(BOLD, DIM).replace(RST, DIM_RST)
+        for line in lines
+    ]
 
 
 def control_hint():
-    """Die Tastensteuerung in beiden Backend-Ansichten sichtbar machen."""
-    return (
-        f"{DIM}Tasten: {BOLD}O{RST}/Strg+O {DIM}Ollama · "
-        f"{BOLD}V{RST}/Strg+V {DIM}vLLM · {BOLD}Q{RST} Beenden{RST}"
-    )
+    """Kompakten, dunkelgrau gehaltenen Hinweis mit beiden Combos liefern."""
+    return f"{HINT}Strg+O=Ollama  Strg+V=vLLM{RST}"
 
 
 def base_name(name):

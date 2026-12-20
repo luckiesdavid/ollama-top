@@ -225,20 +225,21 @@ class BackendSwitchTests(unittest.TestCase):
 
 
 class InteractiveSwitchTests(unittest.TestCase):
-    def test_key_bindings_include_plain_and_control_keys(self):
-        for key in ("o", "O", "\x0f"):
-            self.assertEqual(main.key_action(key), "ollama")
-        for key in ("v", "V", "\x16"):
-            self.assertEqual(main.key_action(key), "vllm")
+    def test_key_bindings_require_two_key_combinations(self):
+        self.assertEqual(main.key_action("\x0f"), "ollama")  # Strg+O
+        self.assertEqual(main.key_action("\x16"), "vllm")  # Strg+V
+        for key in ("o", "O", "v", "V"):
+            self.assertIsNone(main.key_action(key))
         for key in ("q", "Q"):
             self.assertEqual(main.key_action(key), "quit")
         self.assertIsNone(main.key_action(None))
 
-    def test_control_hint_names_all_keys(self):
+    def test_control_hint_names_only_switch_combinations(self):
         hint = common.control_hint()
+        self.assertTrue(hint.startswith(common.HINT))
         self.assertIn("Strg+O", hint)
         self.assertIn("Strg+V", hint)
-        self.assertIn("Beenden", hint)
+        self.assertNotIn("Beenden", hint)
 
     def test_run_returns_switch_request_after_cleanup(self):
         backend = mock.Mock()
@@ -246,7 +247,7 @@ class InteractiveSwitchTests(unittest.TestCase):
         terminal = mock.MagicMock()
         output = io.StringIO()
         with mock.patch.object(main, "TerminalInput", return_value=terminal), \
-                mock.patch.object(main, "read_key", return_value="o"), \
+                mock.patch.object(main, "read_key", return_value="\x0f"), \
                 mock.patch.object(main.sys, "stdout", new=output):
             result = main.run(backend, interactive=True)
         self.assertIsInstance(result, main.SwitchRequest)

@@ -14,13 +14,13 @@ import urllib.request
 from collections import deque
 
 from llm_top_common import BOLD, CYN, DIM, GRN, RED, RST, YEL
-from llm_top_common import cached_price_of, control_hint, eur, price_of, short, system_header, tok, token_cost
+from llm_top_common import cached_price_of, control_hint, eur, price_of, short, subdued_frame, system_header, tok, token_cost
 
 
 DEFAULT_URL = os.environ.get("VLLM_URL", "http://127.0.0.1:8000")
 POLL_INTERVAL = 0.5
 RATE_WINDOW = 3.0
-W = 80
+W = 63  # kompakte Tabellenbreite
 
 # Nur diese Metriken werden für die Gruppenbildung benötigt. Histogramm-Buckets
 # und _created-Messwerte werden durch die exakten Namen ausgeschlossen.
@@ -259,12 +259,13 @@ def render(monitor, notice=None):
     models = monitor.models or sorted({group[0] for group in monitor.groups()})
     title = ", ".join(models) if models else "vLLM"
     lines = system_header(title)
-    lines.append(control_hint())
-    version = f" · vLLM {monitor.version}" if monitor.version else ""
-    load = f" · Load {monitor.load}" if monitor.load is not None else ""
-    lines.append(
-        f"{DIM}{monitor.url}{version}{load} · aggregierte /metrics-Werte{RST}"
+    version = f"vLLM {monitor.version}" if monitor.version else ""
+    load = f"Load {monitor.load}" if monitor.load is not None else ""
+    details = " · ".join(
+        part for part in (version, load, "aggregierte /metrics-Werte") if part
     )
+    lines.append(f"{DIM}{monitor.url}{RST}")
+    lines.append(f"{DIM}{details}{RST}")
     if monitor.error:
         lines.append(f"{RED}API: {monitor.error}{RST}")
     if notice:
@@ -272,8 +273,8 @@ def render(monitor, notice=None):
     lines.append("")
 
     header = (
-        f"{'Modell':<14}{'Eng':<4}{'Run':>4} {'Wait':>4}  "
-        f"{'Out t/s':>7} {'Ø t/s':>7} {'Prefill':>8} {'KV':>6} {'Spec':>6}"
+        f"{'Modell':<13}{'Eng':<4}{'Run':>3} {'Wait':>4}  "
+        f"{'Out t/s':>7} {'Ø t/s':>7} {'Prefill':>8} {'KV':>5} {'Spec':>5}"
     )
     lines.append(f"{BOLD}{header}{RST}")
     lines.append("─" * W)
@@ -298,10 +299,10 @@ def render(monitor, notice=None):
         rows.append(row)
         color = GRN if number(running) > 0 else YEL if number(waiting) > 0 else DIM
         text = (
-            f"{short(model):<14}{engine:<4}{_count_cell(running):>4} "
+            f"{short(model):<13}{engine:<4}{_count_cell(running):>3} "
             f"{_count_cell(waiting):>4}  {_rate_cell(live_output, True):>7} "
             f"{_rate_cell(stats['output_rate']):>7} {_rate_cell(live_prefill, True):>8} "
-            f"{_percent_cell(kv):>6} {_percent_cell(stats['spec']):>6}"
+            f"{_percent_cell(kv):>5} {_percent_cell(stats['spec']):>5}"
         )
         lines.append(color + text + RST)
     if not rows:
@@ -374,39 +375,45 @@ def render(monitor, notice=None):
 
     api_text = eur(api_hour) + "/h" if live_priced else "–"
     lines.append(
-        f"API-Gegenwert jetzt {CYN}{api_text:>9}{RST}  "
-        f"{DIM}keine Request-/Slot-IDs in /metrics{RST}"
+        f"API-Gegenwert jetzt {CYN}{api_text:>9}{RST}"
     )
+    lines.append(f"{DIM}keine Request-/Slot-IDs in /metrics{RST}")
     since_start_text = eur(api_since_start) if since_start_priced else "–"
     lines.append(
-        f"API-Gegenwert seit Start {CYN}{since_start_text:>9}{RST}  "
-        f"{DIM}Token-Zähler seit vLLM-Start{RST}"
+        f"API-Gegenwert seit Start {CYN}{since_start_text:>9}{RST}"
     )
+    lines.append(f"{DIM}Token-Zähler seit vLLM-Start{RST}")
     lines.append("")
 
     lines.append(f"{BOLD}Abgeschlossene Requests (aggregiert seit vLLM-Start){RST}")
     completed_header = (
-        f"{'Modell':<14}{'Eng':<4}{'Anfr.':>6}{'PromptØ':>8}"
-        f"{'OutØ':>8}{'PP/s':>8}{'Out t/s':>8}{'Spec':>6}"
+        f"{'Modell':<13}{'Eng':<4}{'Anfr.':>6}{'PromptØ':>8}"
+        f"{'OutØ':>8}{'PP/s':>8}{'Out t/s':>8}{'Spec':>8}"
     )
     lines.append(f"{BOLD}{completed_header}{RST}")
     lines.append("─" * W)
     for row in rows:
         stats = row["stats"]
         text = (
-            f"{short(row['model']):<14}{row['engine']:<4}{_count_cell(stats['count']):>6}"
+            f"{short(row['model']):<13}{row['engine']:<4}{_count_cell(stats['count']):>6}"
             f"{_token_cell(stats['prompt_avg']):>8}{_token_cell(stats['generation_avg']):>8}"
             f"{_rate_cell(stats['prefill_rate']):>8}{_rate_cell(stats['output_rate']):>8}"
-            f"{_percent_cell(stats['spec']):>6}"
+            f"{_percent_cell(stats['spec']):>8}"
         )
         lines.append(text)
     if not rows:
         lines.append(f"{DIM}–{RST}")
     lines.append(
-        f"{DIM}PP/s = neu berechnete Prefill-Tokens / Prefill-Zeit; "
-        f"Out t/s = harmonisches Mittel der Request-Werte.{RST}"
+        f"{DIM}PP/s = Prefill-Tokens / Prefill-Zeit;{RST}"
     )
-    sys.stdout.write("\033[H" + "\033[K\n".join(lines) + "\033[K\n\033[J")
+    lines.append(
+        f"{DIM}Out t/s = harmonisches Mittel der Request-Werte.{RST}"
+    )
+    # Dezent abgesetzt ganz unten: nur die zwei Wechsel-Tastenkombinationen.
+    lines.append("")
+    lines.append(control_hint())
+    frame = subdued_frame(lines)
+    sys.stdout.write("\033[H" + "\033[K\n".join(frame) + "\033[K\n\033[0m\033[J")
     sys.stdout.flush()
 
 

@@ -28,10 +28,7 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 SWITCH_DIR = os.environ.get(
     "LLM_TOP_SWITCH_DIR", os.path.expanduser("~/projects/vllm"))
 SWITCH_SCRIPTS = {"ollama": "run_ollama", "vllm": "run_vllm"}
-SWITCH_KEYS = {
-    "o": "ollama", "O": "ollama", "\x0f": "ollama",  # Strg+O
-    "v": "vllm", "V": "vllm", "\x16": "vllm",  # Strg+V
-}
+SWITCH_KEYS = {"\x0f": "ollama", "\x16": "vllm"}  # Strg+O, Strg+V
 QUIT_KEYS = {"q", "Q"}
 
 
@@ -93,7 +90,7 @@ def read_key(timeout=0):
 
 
 def key_action(key):
-    """Taste in eine Monitoraktion übersetzen."""
+    """Nur Strg+O/Strg+V schalten das Backend; Q beendet den Monitor."""
     if key in QUIT_KEYS:
         return "quit"
     return SWITCH_KEYS.get(key)

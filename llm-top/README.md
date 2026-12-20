@@ -35,13 +35,11 @@ sind; dann ist eine ausdrückliche Auswahl nötig.
 
 ## Backend tatsächlich umschalten
 
-In der laufenden Monitor-Ansicht stehen die Tasten oben immer sichtbar:
-
-| Taste | Aktion |
-|---|---|
-| **O** oder **Strg+O** | tatsächlich zu Ollama wechseln |
-| **V** oder **Strg+V** | tatsächlich zu vLLM wechseln |
-| **Q** | Monitor beenden |
+In der laufenden Monitor-Ansicht steht dezent abgesetzt und mit einer Leerzeile
+getrennt ganz unten der Hinweis: **Strg+O** für Ollama und **Strg+V** für vLLM.
+Zum Wechseln werden ausschließlich diese beiden Tastenkombinationen ausgewertet;
+die normalen Tasten O und V schalten nicht um. **Q** beendet den Monitor
+weiterhin, ohne dass dieser zusätzliche Schlüssel im Hinweis erscheint.
 
 Der Wechsel verwendet dabei dieselben vorhandenen Skripte wie die einmaligen
 Befehle:

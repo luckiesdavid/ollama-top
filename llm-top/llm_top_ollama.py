@@ -341,7 +341,6 @@ W = 64  # Breite der Anzeige
 def render(model, error=None, notice=None):
     now = time.time()
     o = common.system_header(model, model_gb)
-    o.append(common.control_hint())
     prices = [f"{short(r['name'])} {p[0]:g}/{p[1]:g}" for r in runners if (p := price_of(r["name"]))]
     pl = f"API €/1M In/Out: {' · '.join(prices) if prices else 'nicht hinterlegt (PRICES)'}"
     o.append(f"{DIM}{pl if len(pl) <= W else pl[:W - 1] + '…'}{RST}")
@@ -406,8 +405,13 @@ def render(model, error=None, notice=None):
     for _ in range(DONE_ROWS - len(rows)):
         o.append(f"{DIM}{'':<9}{'·':<14}{'·':<2}{'·':>6}{'·':>6}{'·':>6}{'·':>6}{'·':>5}{'·':>9}{RST}")
 
+    # Dezent abgesetzt ganz unten: nur die zwei Wechsel-Tastenkombinationen.
+    o.append("")
+    o.append(common.control_hint())
+
     # an Ort und Stelle überschreiben statt Bildschirm löschen -> kein Flackern
-    sys.stdout.write("\033[H" + "\033[K\n".join(o) + "\033[K\n\033[J")
+    frame = common.subdued_frame(o)
+    sys.stdout.write("\033[H" + "\033[K\n".join(frame) + "\033[K\n\033[0m\033[J")
     sys.stdout.flush()
 
 

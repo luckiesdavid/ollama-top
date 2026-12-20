@@ -11,9 +11,12 @@ Beispiele:
 """
 import argparse
 import os
+import select
 import subprocess
 import sys
+import termios
 import time
+import tty
 import urllib.request
 
 import llm_top_ollama as ollama
@@ -25,6 +28,75 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 SWITCH_DIR = os.environ.get(
     "LLM_TOP_SWITCH_DIR", os.path.expanduser("~/projects/vllm"))
 SWITCH_SCRIPTS = {"ollama": "run_ollama", "vllm": "run_vllm"}
+SWITCH_KEYS = {
+    "o": "ollama", "O": "ollama", "\x0f": "ollama",  # Strg+O
+    "v": "vllm", "V": "vllm", "\x16": "vllm",  # Strg+V
+}
+QUIT_KEYS = {"q", "Q"}
+
+
+class SwitchRequest:
+    """Internes Signal: Der Monitor soll zu einem anderen Backend wechseln."""
+
+    def __init__(self, target):
+        self.target = target
+
+
+class TerminalInput:
+    """Tastatureingabe ohne Enter; die Original-Einstellungen werden wiederhergestellt."""
+
+    def __init__(self):
+        self.fd = None
+        self.original = None
+
+    def __enter__(self):
+        try:
+            if not sys.stdin.isatty():
+                return self
+            self.fd = sys.stdin.fileno()
+            self.original = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+            # Strg+O und Strg+V nicht als Terminal-Sonderfunktionen behandeln.
+            attrs = termios.tcgetattr(self.fd)
+            attrs[0] &= ~(termios.IXON | getattr(termios, "IEXTEN", 0))
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, attrs)
+        except (OSError, ValueError, termios.error):
+            self.close()
+        return self
+
+    def close(self):
+        if self.fd is not None and self.original is not None:
+            try:
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, self.original)
+            except (OSError, termios.error):
+                pass
+        self.fd = None
+        self.original = None
+
+
+def read_key(timeout=0):
+    """Einen Tastendruck ohne Blockieren lesen; None bedeutet keine Eingabe."""
+    try:
+        if not sys.stdin.isatty():
+            if timeout:
+                time.sleep(timeout)
+            return None
+        fd = sys.stdin.fileno()
+        ready, _, _ = select.select([fd], [], [], timeout)
+        if not ready:
+            return None
+        return os.read(fd, 1).decode("ascii", "ignore") or None
+    except (OSError, ValueError):
+        if timeout:
+            time.sleep(timeout)
+        return None
+
+
+def key_action(key):
+    """Taste in eine Monitoraktion übersetzen."""
+    if key in QUIT_KEYS:
+        return "quit"
+    return SWITCH_KEYS.get(key)
 
 
 def switch_backend(name):
@@ -107,35 +179,83 @@ def make_backend(name, url):
     raise ValueError(f"unbekanntes Backend: {name}")
 
 
-def run(backend, once=False):
-    """Einen Backend-Lebenszyklus mit gemeinsamer Terminalverwaltung ausführen."""
-    try:
-        backend.start()
-    except Exception as error:
-        try:
-            backend.close()
-        except Exception:
-            pass
-        print(f"llm-top: {error}", file=sys.stderr)
-        return 1
+def run(backend, once=False, interactive=None, notice=None):
+    """Einen Backend-Lebenszyklus mit Tastensteuerung ausführen.
 
-    sys.stdout.write("\033[?25l\033[2J")
+    Ein Wechselkey beendet nur die aktuelle Backend-Ansicht und gibt ein
+    SwitchRequest zurück. Der aufrufende Monitor führt danach das Wechsel-Skript
+    aus, nachdem Terminal und Backend-Lebenszyklus sauber beendet wurden.
+    """
+    if interactive is None:
+        try:
+            interactive = not once and sys.stdin.isatty()
+        except (OSError, ValueError):
+            interactive = False
+    backend.notice = notice
+    terminal = TerminalInput() if interactive else None
     try:
+        if terminal is not None:
+            terminal.__enter__()
+        try:
+            backend.start()
+        except Exception as error:
+            print(f"llm-top: {error}", file=sys.stderr)
+            return 1
+
+        sys.stdout.write("\033[?25l\033[2J")
         while True:
             backend.poll()
             backend.render()
             if once:
                 return 1 if backend.failed else 0
-            time.sleep(POLL_INTERVAL)
+            key = read_key(POLL_INTERVAL) if interactive else None
+            if not interactive:
+                time.sleep(POLL_INTERVAL)
+            action = key_action(key)
+            if action == "quit":
+                return 0
+            if action and action != backend.name:
+                return SwitchRequest(action)
     except KeyboardInterrupt:
         return 0
     except Exception as error:
         sys.stdout.write(f"\nllm-top: {error}\n")
         return 1
     finally:
-        backend.close()
-        sys.stdout.write("\033[?25h\n")
+        try:
+            try:
+                backend.close()
+            except Exception:
+                # Die Terminalbereinigung ist wichtiger als ein Cleanup-Fehler.
+                pass
+        finally:
+            if terminal is not None:
+                terminal.close()
+            sys.stdout.write("\033[?25h\n")
+            sys.stdout.flush()
+
+
+def run_monitor(name, url, once=False):
+    """Monitor behalten und bei Tastendruck den tatsächlichen Backend-Wechsel ausführen."""
+    notice = None
+    while True:
+        backend = make_backend(name, url)
+        result = run(backend, once=once, notice=notice)
+        if not isinstance(result, SwitchRequest):
+            return result
+
+        # Das Wechsel-Skript braucht ein normales Terminal für sudo und eigene
+        # Statusmeldungen. run() hat die Tastatur bereits wiederhergestellt.
+        sys.stdout.write("\033[2J\033[H")
         sys.stdout.flush()
+        try:
+            switch_backend(result.target)
+        except RuntimeError as error:
+            # Die bisherige Ansicht weiter anzeigen und den Fehler sichtbar machen.
+            notice = f"Wechsel zu {result.target} fehlgeschlagen: {error}"
+        else:
+            name = result.target
+            notice = f"Backend {name} aktiv"
 
 
 def main(argv=None):
@@ -185,10 +305,9 @@ def main(argv=None):
             parser.exit(1, f"llm-top: {error}\n")
     try:
         name = detect_backend(args.url) if args.backend == "auto" else args.backend
-        backend = make_backend(name, args.url)
     except (RuntimeError, ValueError) as error:
         parser.exit(1, f"llm-top: {error}\n")
-    return run(backend, once=args.once)
+    return run_monitor(name, args.url, once=args.once)
 
 
 if __name__ == "__main__":

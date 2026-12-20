@@ -14,7 +14,7 @@ import urllib.request
 from collections import deque
 
 from llm_top_common import BOLD, CYN, DIM, GRN, RED, RST, YEL
-from llm_top_common import cached_price_of, eur, price_of, short, system_header, tok, token_cost
+from llm_top_common import cached_price_of, control_hint, eur, price_of, short, system_header, tok, token_cost
 
 
 DEFAULT_URL = os.environ.get("VLLM_URL", "http://127.0.0.1:8000")
@@ -255,10 +255,11 @@ def _rate_cell(value, pending=False):
     return f"{value:.1f}" if value < 1000 else f"{value:.0f}"
 
 
-def render(monitor):
+def render(monitor, notice=None):
     models = monitor.models or sorted({group[0] for group in monitor.groups()})
     title = ", ".join(models) if models else "vLLM"
     lines = system_header(title)
+    lines.append(control_hint())
     version = f" · vLLM {monitor.version}" if monitor.version else ""
     load = f" · Load {monitor.load}" if monitor.load is not None else ""
     lines.append(
@@ -266,6 +267,8 @@ def render(monitor):
     )
     if monitor.error:
         lines.append(f"{RED}API: {monitor.error}{RST}")
+    if notice:
+        lines.append(f"{YEL}{notice}{RST}")
     lines.append("")
 
     header = (
@@ -414,6 +417,7 @@ class VllmBackend:
 
     def __init__(self, url=DEFAULT_URL):
         self.monitor = Monitor(url)
+        self.notice = None
 
     def start(self):
         pass
@@ -425,7 +429,7 @@ class VllmBackend:
             self.monitor.error = str(error)
 
     def render(self):
-        render(self.monitor)
+        render(self.monitor, self.notice)
 
     def close(self):
         pass

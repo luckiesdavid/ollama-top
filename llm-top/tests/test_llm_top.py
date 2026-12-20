@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import pathlib
 import sys
 import unittest
@@ -221,6 +222,88 @@ class BackendSwitchTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as raised:
                 main.main(["switch", "ollama"])
         self.assertEqual(raised.exception.code, 1)
+
+
+class InteractiveSwitchTests(unittest.TestCase):
+    def test_key_bindings_include_plain_and_control_keys(self):
+        for key in ("o", "O", "\x0f"):
+            self.assertEqual(main.key_action(key), "ollama")
+        for key in ("v", "V", "\x16"):
+            self.assertEqual(main.key_action(key), "vllm")
+        for key in ("q", "Q"):
+            self.assertEqual(main.key_action(key), "quit")
+        self.assertIsNone(main.key_action(None))
+
+    def test_control_hint_names_all_keys(self):
+        hint = common.control_hint()
+        self.assertIn("Strg+O", hint)
+        self.assertIn("Strg+V", hint)
+        self.assertIn("Beenden", hint)
+
+    def test_run_returns_switch_request_after_cleanup(self):
+        backend = mock.Mock()
+        backend.name = "vllm"
+        terminal = mock.MagicMock()
+        output = io.StringIO()
+        with mock.patch.object(main, "TerminalInput", return_value=terminal), \
+                mock.patch.object(main, "read_key", return_value="o"), \
+                mock.patch.object(main.sys, "stdout", new=output):
+            result = main.run(backend, interactive=True)
+        self.assertIsInstance(result, main.SwitchRequest)
+        self.assertEqual(result.target, "ollama")
+        backend.close.assert_called_once_with()
+        terminal.__enter__.assert_called_once_with()
+        terminal.close.assert_called_once_with()
+
+    def test_run_quits_on_q(self):
+        backend = mock.Mock()
+        backend.name = "ollama"
+        with mock.patch.object(main, "read_key", return_value="q"), \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run(backend, interactive=True)
+        self.assertEqual(result, 0)
+        backend.close.assert_called_once_with()
+
+    def test_successful_interactive_switch_restarts_target_view(self):
+        with mock.patch.object(main, "make_backend") as make, \
+                mock.patch.object(
+                    main, "run", side_effect=[main.SwitchRequest("ollama"), 0]
+                ) as run, \
+                mock.patch.object(main, "switch_backend", return_value=0) as switch, \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run_monitor("vllm", "http://vllm")
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            make.call_args_list,
+            [mock.call("vllm", "http://vllm"), mock.call("ollama", "http://vllm")],
+        )
+        switch.assert_called_once_with("ollama")
+        self.assertEqual(run.call_args_list[1].kwargs["notice"], "Backend ollama aktiv")
+
+    def test_failed_interactive_switch_keeps_current_view(self):
+        with mock.patch.object(main, "make_backend") as make, \
+                mock.patch.object(
+                    main, "run", side_effect=[main.SwitchRequest("ollama"), 0]
+                ) as run, \
+                mock.patch.object(
+                    main, "switch_backend", side_effect=RuntimeError("Sperre aktiv")
+                ), \
+                mock.patch.object(main.sys, "stdout", new=io.StringIO()):
+            result = main.run_monitor("vllm", "http://vllm")
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            make.call_args_list,
+            [mock.call("vllm", "http://vllm"), mock.call("vllm", "http://vllm")],
+        )
+        self.assertIn("Sperre aktiv", run.call_args_list[1].kwargs["notice"])
+
+    def test_terminal_input_restores_saved_settings(self):
+        terminal = main.TerminalInput()
+        terminal.fd = 7
+        terminal.original = ["saved"]
+        with mock.patch.object(main.termios, "tcsetattr") as setattr_:
+            terminal.close()
+        setattr_.assert_called_once_with(7, main.termios.TCSADRAIN, ["saved"])
 
 
 class BackendDetectionTests(unittest.TestCase):

@@ -338,14 +338,17 @@ DONE_ROWS = 5
 W = 64  # Breite der Anzeige
 
 
-def render(model, error=None):
+def render(model, error=None, notice=None):
     now = time.time()
     o = common.system_header(model, model_gb)
+    o.append(common.control_hint())
     prices = [f"{short(r['name'])} {p[0]:g}/{p[1]:g}" for r in runners if (p := price_of(r["name"]))]
     pl = f"API €/1M In/Out: {' · '.join(prices) if prices else 'nicht hinterlegt (PRICES)'}"
     o.append(f"{DIM}{pl if len(pl) <= W else pl[:W - 1] + '…'}{RST}")
     if error:
         o.append(f"{RED}Journal: {error}{RST}")
+    if notice:
+        o.append(f"{YEL}{notice}{RST}")
     o.append("")
 
     # --- Slots: feste Zeilenzahl, feste Spalten ---
@@ -420,6 +423,7 @@ class OllamaBackend:
         self.last_model = 0.0
         self.error = None
         self.reader_thread = None
+        self.notice = None
 
     def start(self):
         """Journal-Rückblick und Live-Follow starten."""
@@ -491,7 +495,7 @@ class OllamaBackend:
             poll_slots()
 
     def render(self):
-        render(self.model, self.error)
+        render(self.model, self.error, self.notice)
 
     def close(self):
         for process in self.procs:

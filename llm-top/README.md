@@ -4,6 +4,16 @@ Gemeinsamer Terminal-Monitor für **Ollama** und **vLLM**. Die App kombiniert di
 Systemanzeige, Modellnamen und API-Preise beider bisherigen Programme, aber behält
 ihre unterschiedlichen Datenquellen und semantischen Grenzen bei.
 
+## Installation unter Linux
+
+```bash
+mkdir -p ~/projects ~/.local/bin
+git clone https://github.com/luckiesdavid/llm-top.git ~/projects/llm-top
+ln -s ~/projects/llm-top/llm-top.py ~/.local/bin/llm-top
+```
+
+Für den Befehl `llm-top` und den optionalen GNOME-Starter muss `~/.local/bin` im Suchpfad liegen. Die externen Skripte für `switch` sind separat einzurichten.
+
 ## Starten
 
 ```bash
@@ -25,8 +35,16 @@ sind; dann ist eine ausdrückliche Auswahl nötig.
 
 ## Backend tatsächlich umschalten
 
-`--backend` wählt nur die Monitor-Ansicht. Um den laufenden Server wirklich zu
-wechseln, verwendet `llm-top` die vorhandenen Wechsel-Skripte:
+In der laufenden Monitor-Ansicht stehen die Tasten oben immer sichtbar:
+
+| Taste | Aktion |
+|---|---|
+| **O** oder **Strg+O** | tatsächlich zu Ollama wechseln |
+| **V** oder **Strg+V** | tatsächlich zu vLLM wechseln |
+| **Q** | Monitor beenden |
+
+Der Wechsel verwendet dabei dieselben vorhandenen Skripte wie die einmaligen
+Befehle:
 
 ```bash
 llm-top switch ollama
@@ -39,16 +57,21 @@ llm-top --switch vllm
 **Achtung:** Der Wechsel stoppt den anderen Server. Das Ziel wird über
 `~/projects/vllm/run_ollama` beziehungsweise `~/projects/vllm/run_vllm` gestartet;
 die Skripte sperren gleichzeitige Wechsel und warten auf die API-Bereitschaft.
-Für Ollama kann dabei `sudo` einen Passwortprompt ausgeben. Nach erfolgreichem
-Wechsel wird der Monitor beendet; anschließend mit `llm-top` neu starten.
-`LLM_TOP_SWITCH_DIR` kann das Verzeichnis der Wechsel-Skripte überschreiben.
+Für Ollama kann dabei `sudo` einen Passwortprompt ausgeben. Die Oberfläche gibt
+das Terminal deshalb vorher wieder frei; das Wechsel-Skript läuft im Vordergrund.
+Danach startet `llm-top` automatisch die Zielansicht, ohne das Programm neu zu
+starten. Schlägt der Wechsel fehl, bleibt die bisherige Ansicht mit einer
+sichtbaren Fehlermeldung geöffnet. `LLM_TOP_SWITCH_DIR` kann das Verzeichnis der
+Wechsel-Skripte überschreiben.
 
-Die gemeinsame Kopfzeile zeigt außerdem eine aktive Ollama-Sperre während eines
-vLLM-Modellwechsels sowie danach an, wenn Ollama pausiert ist und ein vLLM-Container
-läuft. Der Status wird in beiden Backend-Ansichten angezeigt.
+Die einmaligen `switch`- beziehungsweise `--switch`-Befehle führen den Wechsel
+allein aus und enden danach. Die gemeinsame Kopfzeile zeigt außerdem eine aktive
+Ollama-Sperre während eines vLLM-Modellwechsels sowie danach an, wenn Ollama
+pausiert ist und ein vLLM-Container läuft. Der Status wird in beiden
+Backend-Ansichten angezeigt.
 
 Der Starter [llm-top.sh](./llm-top.sh) öffnet bei Bedarf ein Terminalfenster und
-reicht Argumente weiter. Beenden mit **Strg+C**.
+reicht Argumente weiter. Beenden mit **Q** oder **Strg+C**.
 
 ## Aufbau
 
@@ -60,7 +83,7 @@ reicht Argumente weiter. Beenden mit **Strg+C**.
 | `llm_top_vllm.py` | vLLM-Prometheus-Parsing, Raten und aggregierte Tabelle |
 | `llm-top.sh` | Terminal-Starter |
 | `llm-top.desktop` | App-Menü-Eintrag |
-| `tests/test_llm_top.py` | Parser-, Raten-, Formatierungs- und Erkennungstests |
+| `tests/test_llm_top.py` | Parser-, Raten-, Tastensteuerungs- und Wechsel-Tests |
 
 Ollama zeigt weiterhin Slots und Einzelrequests aus Logs. vLLM zeigt weiterhin
 nur aggregierte `/metrics`-Werte; es werden keine Request- oder Slot-IDs erfunden.

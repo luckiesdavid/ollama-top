@@ -44,6 +44,14 @@ DIM, BOLD, GRN, YEL, CYN, RED, RST = (
 )
 
 
+def control_hint():
+    """Die Tastensteuerung in beiden Backend-Ansichten sichtbar machen."""
+    return (
+        f"{DIM}Tasten: {BOLD}O{RST}/Strg+O {DIM}Ollama · "
+        f"{BOLD}V{RST}/Strg+V {DIM}vLLM · {BOLD}Q{RST} Beenden{RST}"
+    )
+
+
 def base_name(name):
     """Hugging-Face-Namen auf den eigentlichen Modellnamen reduzieren."""
     match = re.match(

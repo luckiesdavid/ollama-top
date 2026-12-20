@@ -42,18 +42,8 @@ DIM, BOLD, GRN, YEL, CYN, RED, RST = (
     "\033[2m", "\033[1m", "\033[32m", "\033[33m", "\033[36m",
     "\033[31m", "\033[0m",
 )
-# Nach jedem Farb-Reset wieder dimmen, damit helle Standardtexte zurücktreten.
-DIM_RST = "\033[0m\033[2m"
-# Dunkelgrau bleibt auf verschiedenen Terminals gleichmäßiger gedimmt als DIM.
+# Dunkelgrau nur für die URL-/Backend-Zeile und den Switch-Hinweis.
 HINT = "\033[90m"
-
-
-def subdued_frame(lines):
-    """Dimme einen kompletten Frame und entferne helle Fettdruck-Hervorhebungen."""
-    return [
-        DIM + line.replace(BOLD, DIM).replace(RST, DIM_RST)
-        for line in lines
-    ]
 
 
 def control_hint():
@@ -327,13 +317,13 @@ def ollama_service_status():
 
 def system_header(title, model_gb=None):
     """Die gemeinsame Kopfzeile mit Uhrzeit, RAM, Netz und GPU erzeugen."""
-    lines = [f"{BOLD}{title}{RST}  {DIM}{time.strftime('%H:%M:%S')}{RST}"]
+    lines = [f"{BOLD}{title}{RST}  {time.strftime('%H:%M:%S')}"]
     try:
         used, total = ram()
         percent = used / total
         color = GRN if percent < 0.75 else YEL if percent < 0.9 else RED
         model_text = (
-            f"  {DIM}Modelle {model_gb:.0f} GB{RST}"
+            f"  Modelle {model_gb:.0f} GB"
             if model_gb is not None else ""
         )
         lines.append(

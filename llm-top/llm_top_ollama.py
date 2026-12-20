@@ -39,7 +39,6 @@ rate_fmt = common.rate_fmt
 eur = common.eur
 tok = common.tok
 bar = common.bar
-DIM = common.DIM
 BOLD = common.BOLD
 GRN = common.GRN
 YEL = common.YEL
@@ -343,7 +342,7 @@ def render(model, error=None, notice=None):
     o = common.system_header(model, model_gb)
     prices = [f"{short(r['name'])} {p[0]:g}/{p[1]:g}" for r in runners if (p := price_of(r["name"]))]
     pl = f"API €/1M In/Out: {' · '.join(prices) if prices else 'nicht hinterlegt (PRICES)'}"
-    o.append(f"{DIM}{pl if len(pl) <= W else pl[:W - 1] + '…'}{RST}")
+    o.append(pl if len(pl) <= W else pl[:W - 1] + '…')
     if error:
         o.append(f"{RED}Journal: {error}{RST}")
     if notice:
@@ -378,14 +377,14 @@ def render(model, error=None, notice=None):
             row = f"{YEL}{'prefill':<8}{(f'{tps:.0f}' if tps is not None else '…'):>7}{RST}{'–':>7}" \
                   f"{s.get('prompt', 0):>8}  {YEL}{prog}{RST}"
         else:
-            row = f"{DIM}{'idle':<8}{'–':>7}{'–':>7}{'–':>8}  {'':<15}{RST}"
+            row = f"{'idle':<8}{'–':>7}{'–':>7}{'–':>8}  {'':<15}"
         o.append(f"{short(key[0]):<14}{key[1]:<2}{row}")
     if not keys:
-        o.append(f"{DIM}kein Modell geladen{RST}")
+        o.append("kein Modell geladen")
     o.append("─" * W)
     o.append(f"{BOLD}{'Σ':<16}{f'{active} aktiv':<8}{total3:>7.1f}{total:>7.1f}{RST}")
     d = today if today["date"] == time.strftime("%Y-%m-%d") else {"n": 0, "in": 0, "out": 0, "eur": 0.0, "unpriced": 0}
-    o.append(f"API-Gegenwert jetzt {CYN}{eur(eur_h):>9}/h{RST}   {DIM}heute {tok(d['in'])} In · {tok(d['out'])} Out{RST}")
+    o.append(f"API-Gegenwert jetzt {CYN}{eur(eur_h):>9}/h{RST}   heute {tok(d['in'])} In · {tok(d['out'])} Out")
     extra = f"  {YEL}{d['unpriced']} o. Preis{RST}" if d["unpriced"] else ""
     o.append(f"API-Kosten heute    {CYN}{BOLD}{eur(d['eur']):>9}{RST}  {d['n']} Anfr.{extra}")
     o.append("")
@@ -403,15 +402,14 @@ def render(model, error=None, notice=None):
                  f"{dr:>5}"
                  f"{(eur(d['eur']) if 'eur' in d else '–'):>9}")
     for _ in range(DONE_ROWS - len(rows)):
-        o.append(f"{DIM}{'':<9}{'·':<14}{'·':<2}{'·':>6}{'·':>6}{'·':>6}{'·':>6}{'·':>5}{'·':>9}{RST}")
+        o.append(f"{'':<9}{'·':<14}{'·':<2}{'·':>6}{'·':>6}{'·':>6}{'·':>6}{'·':>5}{'·':>9}")
 
     # Dezent abgesetzt ganz unten: nur die zwei Wechsel-Tastenkombinationen.
     o.append("")
     o.append(common.control_hint())
 
     # an Ort und Stelle überschreiben statt Bildschirm löschen -> kein Flackern
-    frame = common.subdued_frame(o)
-    sys.stdout.write("\033[H" + "\033[K\n".join(frame) + "\033[K\n\033[0m\033[J")
+    sys.stdout.write("\033[H" + "\033[K\n".join(o) + "\033[K\n\033[0m\033[J")
     sys.stdout.flush()
 
 

@@ -14,7 +14,7 @@ import urllib.request
 from collections import deque
 
 from llm_top_common import BOLD, CYN, DIM, GRN, RED, RST, YEL
-from llm_top_common import cached_price_of, control_hint, eur, price_of, short, subdued_frame, system_header, tok, token_cost
+from llm_top_common import cached_price_of, control_hint, eur, price_of, short, system_header, tok, token_cost
 
 
 DEFAULT_URL = os.environ.get("VLLM_URL", "http://127.0.0.1:8000")
@@ -297,7 +297,7 @@ def render(monitor, notice=None):
             "stats": stats,
         }
         rows.append(row)
-        color = GRN if number(running) > 0 else YEL if number(waiting) > 0 else DIM
+        color = GRN if number(running) > 0 else YEL if number(waiting) > 0 else ""
         text = (
             f"{short(model):<13}{engine:<4}{_count_cell(running):>3} "
             f"{_count_cell(waiting):>4}  {_rate_cell(live_output, True):>7} "
@@ -306,7 +306,7 @@ def render(monitor, notice=None):
         )
         lines.append(color + text + RST)
     if not rows:
-        lines.append(f"{DIM}keine vLLM-Metriken verfügbar{RST}")
+        lines.append("keine vLLM-Metriken verfügbar")
     lines.append("─" * W)
     total_running = sum(number(row["running"]) for row in rows)
     total_waiting = sum(number(row["waiting"]) for row in rows)
@@ -328,8 +328,8 @@ def render(monitor, notice=None):
     total_prompt = number(metric_sum(monitor.samples, "vllm:prompt_tokens_total"))
     total_generation = number(metric_sum(monitor.samples, "vllm:generation_tokens_total"))
     lines.append(
-        f"{DIM}Zähler seit vLLM-Start: {tok(total_prompt)} In · "
-        f"{tok(total_generation)} Out · {int(total_requests)} Anfr.{RST}"
+        f"Zähler seit vLLM-Start: {tok(total_prompt)} In · "
+        f"{tok(total_generation)} Out · {int(total_requests)} Anfr."
     )
     cached_metric_present = metric_sum(
         monitor.samples, "vllm:prompt_tokens_cached_total") is not None
@@ -377,12 +377,12 @@ def render(monitor, notice=None):
     lines.append(
         f"API-Gegenwert jetzt {CYN}{api_text:>9}{RST}"
     )
-    lines.append(f"{DIM}keine Request-/Slot-IDs in /metrics{RST}")
+    lines.append("keine Request-/Slot-IDs in /metrics")
     since_start_text = eur(api_since_start) if since_start_priced else "–"
     lines.append(
         f"API-Gegenwert seit Start {CYN}{since_start_text:>9}{RST}"
     )
-    lines.append(f"{DIM}Token-Zähler seit vLLM-Start{RST}")
+    lines.append("Token-Zähler seit vLLM-Start")
     lines.append("")
 
     lines.append(f"{BOLD}Abgeschlossene Requests (aggregiert seit vLLM-Start){RST}")
@@ -402,18 +402,13 @@ def render(monitor, notice=None):
         )
         lines.append(text)
     if not rows:
-        lines.append(f"{DIM}–{RST}")
-    lines.append(
-        f"{DIM}PP/s = Prefill-Tokens / Prefill-Zeit;{RST}"
-    )
-    lines.append(
-        f"{DIM}Out t/s = harmonisches Mittel der Request-Werte.{RST}"
-    )
+        lines.append("–")
+    lines.append("PP/s = Prefill-Tokens / Prefill-Zeit;")
+    lines.append("Out t/s = harmonisches Mittel der Request-Werte.")
     # Dezent abgesetzt ganz unten: nur die zwei Wechsel-Tastenkombinationen.
     lines.append("")
     lines.append(control_hint())
-    frame = subdued_frame(lines)
-    sys.stdout.write("\033[H" + "\033[K\n".join(frame) + "\033[K\n\033[0m\033[J")
+    sys.stdout.write("\033[H" + "\033[K\n".join(lines) + "\033[K\n\033[0m\033[J")
     sys.stdout.flush()
 
 

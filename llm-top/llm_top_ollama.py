@@ -38,7 +38,6 @@ ram = common.ram
 net = common.net
 rate_fmt = common.rate_fmt
 eur = common.eur
-tok = common.tok
 bar = common.bar
 BOLD = common.BOLD
 GRN = common.GRN
@@ -776,6 +775,8 @@ def render(
     if notice:
         o.append(f"{YEL}{notice}{RST}")
     o.append("")
+    o.extend(common.cost_summary(ollama_history, vllm_history))
+    o.append("")
 
     # --- Slots: feste Zeilenzahl, feste Spalten ---
     o.append(f"{BOLD}{'Modell':<14}{'S':<2}{'Status':<8}{'t/s':>7}{'Ø t/s':>7}{'Tok.':>8}  {'Prefill':<15}{RST}")
@@ -811,14 +812,7 @@ def render(
         o.append("kein Modell geladen")
     o.append("─" * W)
     o.append(f"{BOLD}{'Σ':<16}{f'{active} aktiv':<8}{total3:>7.1f}{total:>7.1f}{RST}")
-    current_date = time.strftime("%Y-%m-%d")
-    daily_history = ollama_history if isinstance(ollama_history, dict) else {}
-    days = daily_history.get("days") or {}
-    d = days.get(current_date, blank_usage())
-    o.append(f"API-Gegenwert jetzt {CYN}{eur(eur_h):>9}/h{RST}   heute {tok(d['in'])} In · {tok(d['out'])} Out")
-    notes = common.usage_notes(d)
-    extra = f"  {YEL}{notes}{RST}" if notes else ""
-    o.append(f"API-Kosten heute    {CYN}{BOLD}{eur(d['eur']):>9}{RST}  {d['n']} Anfr.{extra}")
+    o.append(f"API-Gegenwert jetzt {CYN}{eur(eur_h):>9}/h{RST}")
     o.append("")
 
     # --- Abgeschlossene Anfragen: immer DONE_ROWS Zeilen ---
@@ -843,15 +837,7 @@ def render(
         o.append(f"{'':<9}{'·':<14}{'·':<2}{'·':>6}{'·':>6}{'·':>6}{'·':>6}{'·':>5}{'·':>9}")
 
     o.append("")
-    o.append(f"{BOLD}Kostenstatistik (aktueller PGX-Boot){RST}")
-    if history_loading:
-        o.append("Ollama-Journal wird für die PGX-Langzeitstatistik gelesen …")
-    else:
-        o.extend(common.history_summary(
-            ollama_history, vllm_history, details=True
-        ))
     # Dezent abgesetzt ganz unten: nur die zwei Wechsel-Tastenkombinationen.
-    o.append("")
     o.append(common.control_hint())
 
     # an Ort und Stelle überschreiben statt Bildschirm löschen -> kein Flackern

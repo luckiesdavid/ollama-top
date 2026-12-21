@@ -92,22 +92,23 @@ sind zusätzlich die Cache-Preise hinterlegt: Input `0,08925 €`, gecachtes Inp
 `0,010625 €` und Output `0,255 €` pro Million Tokens. Gecachte Prompt-Tokens
 werden mit dem separaten Cache-Preis statt mit dem normalen Input-Preis berechnet.
 
-**API-Gegenwert heute** und **API-Kosten heute** beziehen sich auf den aktuellen
-Kalendertag, nicht auf den Programm- oder Serverstart. Die Langzeitstatistik
-beschränkt sich auf den aktuellen PGX-Boot:
+Beide Backend-Ansichten zeigen oben drei gemeinsame EUR-Zeilen:
+**Kosten heute**, **Kosten diese Woche** (Montag bis Sonntag) und
+**Kosten gesamt**. `O` und `v` zeigen die bekannten Ollama- beziehungsweise
+vLLM-Anteile; die erste Zahl summiert beide Backends.
 
-- Ollama wertet das Journal seit dem Boot aus. Ältere Boots werden nicht
-  übernommen. Bekannte Tokens unvollständiger Requests bleiben in den Token-
+- Ollama wertet das Journal seit dem aktuellen PGX-Boot aus. Ältere Boots werden
+  nicht übernommen. Bekannte Tokens unvollständiger Requests bleiben in den Token-
   Summen, erhalten aber keinen geschätzten EUR-Gegenwert.
 - vLLM speichert aggregierte `/metrics`-Snapshots im XDG-State. Die erste
   Stichprobe ist nur eine Baseline; gezählt werden ausschließlich beobachtete,
   nichtnegative Zähler-Deltas. Werte vor Monitorbeginn oder Serverstart sowie
   Neustart-, fehlenden und Mitternachtsperioden werden nicht hochgerechnet.
 
-Deshalb ist **„bekannt gespart (Teilsumme)“** bewusst keine vollständige
-rekonstruierbare PGX-Gesamtsumme. Die Anzeige nennt Messzeiträume und Lücken;
-fehlende historische Zähler können aus dem aktuellen Server nicht ergänzt werden.
-Die Stundenanzeige bleibt eine Momentaufnahme und benötigt zwei Stichproben.
+**Kosten gesamt** ist deshalb die bekannte Teilsumme des aktuellen PGX-Boots, keine
+vollständige Summe über frühere Boots. `≥` und `Lücke(n)` kennzeichnen fehlende
+oder nicht bewertbare Werte; fehlende Perioden werden nicht geschätzt. Die
+Stundenanzeige bleibt eine Momentaufnahme und benötigt zwei Stichproben.
 
 ## Installation als Befehl
 

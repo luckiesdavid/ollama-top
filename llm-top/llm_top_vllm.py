@@ -587,6 +587,17 @@ def render(monitor, notice=None):
         lines.append(f"{YEL}{notice}{RST}")
     lines.append("")
 
+    # Die Ollama-Historie wird für beide Backend-Ansichten gemeinsam gelesen.
+    # Ein frisch gelesener Stand hat Vorrang vor dem persistent gespeicherten.
+    from llm_top_ollama import history_collector
+    collector = history_collector()
+    collector.start()
+    ollama_history = collector.current()
+    lines.extend(common.cost_summary(ollama_history, monitor.usage.history()))
+    if collector.error:
+        lines.append(f"{YEL}Ollama-Historie: {collector.error}{RST}")
+    lines.append("")
+
     header = (
         f"{'Modell':<13}{'Eng':<4}{'Run':>3} {'Wait':>4}  "
         f"{'Out t/s':>7} {'Ø t/s':>7} {'Prefill':>8} {'KV':>5} {'Spec':>5}"
@@ -639,29 +650,6 @@ def render(monitor, notice=None):
         f"{BOLD}Σ {total_running:.0f} laufend · {total_waiting:.0f} wartend · "
         f"Out {output_text} t/s · Prefill {prefill_text} t/s{RST}"
     )
-    today = monitor.usage.today()
-    today_date = time.strftime("%Y-%m-%d")
-    today_gap = monitor.usage.today_gap(today_date)
-    lines.append(
-        f"API-Gegenwert heute {CYN}{eur(today['eur']):>9}{RST}  "
-        f"{int(round(today['n']))} Anfr."
-    )
-    lines.append(
-        f"Token-Werte heute   {tok(today['in'])} In · "
-        f"{tok(today['out'])} Out"
-    )
-    notes = common.usage_notes(today)
-    if notes:
-        lines.append(f"{YEL}{notes}{RST}")
-    if not monitor.usage.history().get("coverage", {}).get("snapshots"):
-        lines.append("Noch keine vLLM-Snapshots; Tageswerte nicht rückgeregelt.")
-    elif today_gap:
-        lines.append(
-            f"{YEL}Heute enthält {today_gap} nicht zuordenbare "
-            "Messlücke(n); keine Hochrechnung.{RST}"
-        )
-    else:
-        lines.append("Tageswerte aus beobachteten Zähler-Deltas; Baseline ist nicht gezählt")
     lines.append("keine Request-/Slot-IDs in /metrics")
 
     # Die Stundenrate bleibt eine Momentaufnahme aus zwei Metrik-Stichproben.
@@ -720,20 +708,7 @@ def render(monitor, notice=None):
     lines.append("PP/s = Prefill-Tokens / Prefill-Zeit;")
     lines.append("Out t/s = harmonisches Mittel der Request-Werte.")
 
-    # Die Ollama-Historie wird bei Bedarf im separaten Prozess aus dem Journal
-    # gelesen. Ein frisch gelesener Stand hat Vorrang vor dem persistent
-    # gespeicherten Stand; beim Backendwechsel wird nichts doppelt gezählt.
-    from llm_top_ollama import history_collector
-    collector = history_collector()
-    collector.start()
-    ollama_history = collector.current()
     lines.append("")
-    lines.append(f"{BOLD}Kostenstatistik (aktueller PGX-Boot){RST}")
-    lines.extend(common.history_summary(
-        ollama_history, monitor.usage.history(), details=True
-    ))
-    if collector.error:
-        lines.append(f"{YEL}Ollama-Historie: {collector.error}{RST}")
     # Dezent abgesetzt ganz unten: nur die zwei Wechsel-Tastenkombinationen.
     lines.append("")
     lines.append(control_hint())

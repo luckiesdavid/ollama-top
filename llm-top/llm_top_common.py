@@ -5,6 +5,7 @@ Die beiden Backends liefern unterschiedliche Metriken. Diese Modul enthält nur
 Code, der für beide Ansichten gleich ist: Systemwerte, Modellnamen, Preise und
 Terminalformatierungen.
 """
+import datetime as dt
 import fcntl
 import json
 import os
@@ -413,73 +414,184 @@ def _vllm_has_snapshots(history):
         return False
 
 
-def history_summary(ollama_history=None, vllm_history=None, details=False):
-    """Kombinierte PGX-Summe mit ausdrücklicher Datenabdeckung.
+def _history_available(history, vllm_backend=False):
+    """Ob ein Backend einen verwertbaren persistent gespeicherten Stand hat."""
+    if not isinstance(history, dict) or not history:
+        return False
+    # Ein vLLM-Stand ohne Snapshot ist nur eine leere Baseline. Sein EUR-Wert
+    # darf deshalb nicht wie eine gemessene Null oder eine Rückrechnung aussehen.
+    if vllm_backend and "coverage" in history and not _vllm_has_snapshots(history):
+        return False
+    return True
 
-    ``details=True`` ergänzt alle modell- und tagesbezogenen Werte. Nur Werte
-    aus dem aktuellen PGX-Boot werden kombiniert; vLLM-Werte bestehen aus
-    beobachteten Deltas und werden nicht auf fehlende Zeiträume hochgerechnet.
-    """
-    ollama_usage = _source_usage(ollama_history)
-    vllm_available = _vllm_has_snapshots(vllm_history)
-    vllm_usage = _source_usage(vllm_history) if vllm_available else empty_usage()
-    total = empty_usage()
-    add_usage(total, ollama_usage)
-    add_usage(total, vllm_usage)
-    if not ollama_history and not vllm_history:
-        return ["PGX Langzeit: Historie wird geladen …"]
-    boot = None
-    for candidate in (ollama_history, vllm_history):
-        if isinstance(candidate, dict) and candidate.get("boot") is not None:
-            boot = candidate["boot"]
-            break
-    heading = "PGX Langzeit"
-    if boot is not None:
-        heading += f" seit {_boot_label(boot)}"
-    lines = [
-        f"{heading} – bekannt gespart (Teilsumme): {eur(total['eur'])}",
-        f"{int(round(total['n']))} Anfr. · {tok(total['in'])} In · "
-        f"{tok(total['out'])} Out · {int(round(total['unpriced']))} o. Preis",
-        f"Ollama {eur(ollama_usage['eur'])} · vLLM {eur(vllm_usage['eur'])}",
-        "Nur bekannte Werte; fehlende Perioden werden nicht hochgerechnet",
-    ]
-    ranges = []
-    ollama_range = _history_range(ollama_history, ollama=True)
-    vllm_range = _history_range(vllm_history) if vllm_available else None
-    if ollama_range:
-        ranges.append(f"Ollama-Journal {ollama_range[0]}–{ollama_range[1]}")
-    if vllm_range:
-        ranges.append(f"vLLM-Messung {vllm_range[0]}–{vllm_range[1]}")
-    if ranges:
-        lines.append(" · ".join(ranges))
-    if ollama_history and not ollama_range:
-        lines.append("Ollama: Journal wird geladen …")
-    elif not ollama_history:
-        lines.append("Ollama: keine Journalwerte verfügbar")
-    if vllm_available:
-        coverage = vllm_history.get("coverage", {})
-        gaps = sum(
-            int(coverage.get(key, 0) or 0)
-            for key in (
-                "baselines", "boundaries", "restarts", "incomplete",
-                "new_groups", "missing_groups",
-            )
-        )
-        if not gaps:
-            gaps = sum(
-                int(value or 0)
-                for value in vllm_history.get("day_gaps", {}).values()
-            )
-        lines.append(
-            "vLLM nur beobachtete Deltas; Neustart-/Tageslücken nicht geschätzt"
-            + (f" · {gaps} Lücken" if gaps else "")
-        )
+
+def _day_usage(history, dates=None):
+    """Summe der Tageswerte; ``dates=None`` meint alle gespeicherten Tage."""
+    result = empty_usage()
+    if not isinstance(history, dict):
+        return result
+    days = history.get("days") or {}
+    if not isinstance(days, dict):
+        return result
+    for key, value in days.items():
+        try:
+            day = dt.date.fromisoformat(str(key))
+        except (TypeError, ValueError):
+            continue
+        if dates is not None and day not in dates:
+            continue
+        if isinstance(value, dict):
+            add_usage(result, value)
+    return result
+
+
+def _coverage_gaps(history):
+    """Lücken aus der globalen vLLM-Abdeckungsstatistik zählen."""
+    if not isinstance(history, dict) or not _vllm_has_snapshots(history):
+        return 0
+    coverage = history.get("coverage") or {}
+    if not isinstance(coverage, dict):
+        return 0
+    result = 0
+    for key in (
+        "baselines", "boundaries", "restarts", "incomplete",
+        "new_groups", "missing_groups",
+    ):
+        try:
+            result += int(coverage.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            pass
+    return result
+
+
+def _period_gaps(history, dates=None):
+    """Anzahl der bekannten nicht zuordenbaren Perioden in einem Zeitraum."""
+    if not isinstance(history, dict):
+        return 0
+    day_gaps = history.get("day_gaps") or {}
+    result = 0
+    if isinstance(day_gaps, dict):
+        for key, value in day_gaps.items():
+            try:
+                day = dt.date.fromisoformat(str(key))
+                count = int(value or 0)
+            except (TypeError, ValueError):
+                continue
+            if dates is None or day in dates:
+                result += count
+    # Ältere Stände können Lücken nur in coverage speichern. Nur verwenden,
+    # wenn keine Tageslücken vorhanden sind, damit nichts doppelt gezählt wird.
+    if not result and dates is None:
+        result = _coverage_gaps(history)
+    return result
+
+
+def _cost_row(label, usage, ollama_usage, vllm_usage,
+              ollama_available, vllm_available, *, prefix="", suffix="",
+              partial=False, gaps=0, unassigned_gaps=False):
+    """Eine kompakte Kostenzeile mit Gesamt- und Backend-Teilsummen."""
+    if ollama_available or vllm_available:
+        amount = eur(usage["eur"])
     else:
-        lines.append("vLLM: keine Snapshots; keine Rückrechnung")
-    if total["unknown"]:
-        lines.append(f"{int(round(total['unknown']))} Modell unbekannt")
-    if total["incomplete"]:
-        lines.append(f"{int(round(total['incomplete']))} unvollständig")
+        amount = "…"
+    if partial and amount != "…":
+        # >= ist eine bekannte Untergrenze, kein geschätzter Fehlwert.
+        amount = "≥" + amount
+    ollama_text = eur(ollama_usage["eur"]) if ollama_available else "…"
+    vllm_text = eur(vllm_usage["eur"]) if vllm_available else "…"
+    detail = f"O {ollama_text} + v {vllm_text}"
+    if prefix:
+        detail = f"{prefix} · {detail}"
+    notes = [suffix] if suffix else []
+    if gaps:
+        notes.append(f"{gaps} Lücke" if gaps == 1 else f"{gaps} Lücken")
+    elif unassigned_gaps:
+        notes.append("Lücken möglich")
+    if notes:
+        detail += " · " + " · ".join(notes)
+    return f"{label:<19}{amount:>10}  {detail}"
+
+
+def cost_summary(ollama_history=None, vllm_history=None, now=None):
+    """Drei gemeinsame EUR-Zeilen für Heute, ISO-Woche und Boot-Teilsumme.
+
+    Heute und Woche summieren nur tageweise zuordenbare Werte aus **beiden**
+    Backends. ``gesamt`` verwendet die Gesamtteilsummen des aktuellen PGX-Boots.
+    Mitternachts- und Messlücken werden nicht aufgeteilt oder hochgerechnet;
+    ``≥`` und ``Lücke`` machen die bekannte Untergrenze sichtbar.
+    """
+    now = time.time() if now is None else now
+    today = dt.datetime.fromtimestamp(now).date()
+    week_start = today - dt.timedelta(days=today.weekday())
+    week_dates = {week_start + dt.timedelta(days=index) for index in range(7)}
+    ollama_available = _history_available(ollama_history)
+    vllm_available = _history_available(vllm_history, vllm_backend=True)
+
+    def values(dates=None, total=False):
+        if total:
+            o_usage = (
+                _source_usage(ollama_history) if ollama_available
+                else empty_usage()
+            )
+            v_usage = (
+                _source_usage(vllm_history) if vllm_available
+                else empty_usage()
+            )
+        else:
+            o_usage = (
+                _day_usage(ollama_history, dates) if ollama_available
+                else empty_usage()
+            )
+            v_usage = (
+                _day_usage(vllm_history, dates) if vllm_available
+                else empty_usage()
+            )
+        usage = empty_usage()
+        add_usage(usage, o_usage)
+        add_usage(usage, v_usage)
+        gaps = _period_gaps(ollama_history, dates)
+        gaps += _period_gaps(vllm_history, dates)
+        # Für eine einzelne Periode sind nur Tageslücken zuweisbar.
+        # Bleiben globale vLLM-Lücken ohne Tageszuordnung, ist die Summe ebenso
+        # nur eine Untergrenze; die mögliche Lücke wird ohne erfundene Zahl genannt.
+        unassigned_gaps = (
+            dates is not None and not gaps
+            and (_coverage_gaps(ollama_history) + _coverage_gaps(vllm_history) > 0)
+        )
+        incomplete = any(
+            usage.get(key, 0) for key in ("unpriced", "unknown", "incomplete")
+        )
+        partial = (
+            not ollama_available or not vllm_available or bool(gaps)
+            or bool(incomplete) or unassigned_gaps
+        )
+        return usage, o_usage, v_usage, partial, gaps, unassigned_gaps
+
+    lines = []
+    for label, dates, total, prefix, suffix in (
+        ("Kosten heute", {today}, False, "", ""),
+        ("Kosten diese Woche", week_dates, False, "Mo–So", ""),
+        # Die vorhandene Historie ist bewusst auf den aktuellen Boot begrenzt.
+        ("Kosten gesamt", None, True, "", "Teilsumme · Boot"),
+    ):
+        usage, o_usage, v_usage, partial, gaps, unassigned_gaps = values(
+            dates, total
+        )
+        if total:
+            # Auch ohne erkennbare Messlücke ist dies nur die bekannte Boot-
+            # Teilsumme, nie eine behauptete Vollständigkeit über frühere Boots.
+            partial = True
+        lines.append(_cost_row(
+            label, usage, o_usage, v_usage, ollama_available, vllm_available,
+            prefix=prefix, suffix=suffix, partial=partial, gaps=gaps,
+            unassigned_gaps=unassigned_gaps,
+        ))
+    return lines
+
+
+def history_summary(ollama_history=None, vllm_history=None, details=False, now=None):
+    """Kompatibler Wrapper; Details nur auf ausdrücklichen Wunsch."""
+    lines = cost_summary(ollama_history, vllm_history, now=now)
     if details:
         lines.extend(history_details(ollama_history, vllm_history))
     return lines

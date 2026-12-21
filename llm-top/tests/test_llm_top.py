@@ -56,6 +56,77 @@ class CommonTests(unittest.TestCase):
         self.assertIsNone(common.token_cost(2000000, 1000000, prices, None, 1))
         self.assertIsNone(common.token_cost(2000000, 1000000, None, 0.010625, 0))
 
+    def test_cost_summary_combines_backends_and_iso_week(self):
+        # Mittwoch, 23.12.2026: Montag bis Sonntag ist die ISO-Woche.
+        now = time.mktime((2026, 12, 23, 12, 0, 0, 0, 0, -1))
+        ollama_history = {
+            "total": {"eur": 0.121},
+            "days": {
+                "2026-12-20": {"eur": 0.100},  # vorige Woche
+                "2026-12-21": {"eur": 0.010},
+                "2026-12-23": {"eur": 0.001},
+                "2026-12-28": {"eur": 0.010},  # nächste Woche
+            },
+        }
+        vllm_history = {
+            "total": {"eur": 0.242},
+            "days": {
+                "2026-12-20": {"eur": 0.200},
+                "2026-12-21": {"eur": 0.020},
+                "2026-12-23": {"eur": 0.002},
+                "2026-12-28": {"eur": 0.020},
+            },
+            "coverage": {"snapshots": 2},
+        }
+        lines = common.cost_summary(ollama_history, vllm_history, now=now)
+        self.assertEqual(len(lines), 3)
+        self.assertIn("0.0030€", lines[0])
+        self.assertIn("O 0.0010€ + v 0.0020€", lines[0])
+        self.assertIn("0.0330€", lines[1])
+        self.assertIn("O 0.0110€ + v 0.0220€", lines[1])
+        self.assertIn("0.3630€", lines[2])
+        self.assertIn("Teilsumme · Boot", lines[2])
+
+    def test_cost_summary_marks_gaps_and_missing_backends(self):
+        now = time.mktime((2026, 12, 23, 12, 0, 0, 0, 0, -1))
+        date = "2026-12-23"
+        ollama_history = {"days": {date: {"eur": 0.001}}}
+        vllm_history = {
+            "days": {date: {"eur": 0.002}},
+            "day_gaps": {date: 1},
+            "coverage": {"snapshots": 2},
+        }
+        lines = common.cost_summary(ollama_history, vllm_history, now=now)
+        self.assertIn("≥0.0030€", lines[0])
+        self.assertIn("1 Lücke", lines[0])
+
+        missing_vllm = common.cost_summary(
+            ollama_history, vllm._new_history(), now=now
+        )
+        self.assertIn("≥0.0010€", missing_vllm[0])
+        self.assertIn("O 0.0010€ + v …", missing_vllm[0])
+
+    def test_cost_summary_marks_unassigned_vllm_gaps(self):
+        now = time.mktime((2026, 12, 23, 12, 0, 0, 0, 0, -1))
+        date = "2026-12-23"
+        ollama_history = {
+            "total": {"eur": 0.001},
+            "days": {date: {"eur": 0.001}},
+        }
+        vllm_history = {
+            "total": {"eur": 0.002},
+            "days": {date: {"eur": 0.002}},
+            # Älterer Stand: globale Lücke, aber keine Tageszuordnung.
+            "coverage": {"snapshots": 2, "baselines": 1},
+        }
+        lines = common.cost_summary(ollama_history, vllm_history, now=now)
+        self.assertIn("≥0.0030€", lines[0])
+        self.assertIn("Lücken möglich", lines[0])
+        self.assertIn("≥0.0030€", lines[1])
+        self.assertIn("Lücken möglich", lines[1])
+        self.assertIn("≥0.0030€", lines[2])
+        self.assertIn("1 Lücke", lines[2])
+
     def test_system_header_uses_common_system_values(self):
         with mock.patch.object(common, "ram", return_value=(50.0, 100.0)), \
                 mock.patch.object(common, "net", return_value=None), \
@@ -613,6 +684,7 @@ class OllamaStatisticsTests(unittest.TestCase):
         supplied = copy.deepcopy(ollama.history)
         supplied["days"][date] = common.empty_usage()
         supplied["days"][date].update(n=7, **{"in": 2000, "out": 3000, "eur": 0.01})
+        supplied["total"] = copy.deepcopy(supplied["days"][date])
         ollama.history["days"][date] = common.empty_usage()
         ollama.history["days"][date].update(n=99, **{"in": 9000, "out": 9000, "eur": 0.99})
         output = io.StringIO()
@@ -620,10 +692,12 @@ class OllamaStatisticsTests(unittest.TestCase):
                 mock.patch.object(ollama.sys, "stdout", new=output):
             ollama.render("test", ollama_history=supplied, vllm_history={})
         text = output.getvalue()
-        self.assertIn("2k In · 3k Out", text)
-        self.assertIn("7 Anfr.", text)
-        self.assertNotIn("9k In", text)
-        self.assertNotIn("99 Anfr.", text)
+        self.assertIn("Kosten heute", text)
+        self.assertIn("Kosten diese Woche", text)
+        self.assertIn("Kosten gesamt", text)
+        self.assertIn("O 0.0100€ + v …", text)
+        self.assertNotIn("0.9900€", text)
+        self.assertNotIn("2k In", text)
 
 
 class RendererTests(unittest.TestCase):
@@ -687,7 +761,7 @@ class RendererTests(unittest.TestCase):
         monitor.groups.return_value = []
         return monitor
 
-    def test_ollama_renderer_shows_daily_model_and_combined_statistics(self):
+    def test_ollama_renderer_shows_compact_combined_costs(self):
         o_history, v_history = self.histories()
         output = io.StringIO()
         with mock.patch.object(common, "system_header", return_value=[]), \
@@ -696,21 +770,16 @@ class RendererTests(unittest.TestCase):
                 "test", ollama_history=o_history, vllm_history=v_history
             )
         text = output.getvalue()
-        self.assertIn("API-Kosten heute", text)
-        self.assertIn("3k In · 200 Out", text)
-        self.assertIn("1 o. Preis", text)
-        self.assertIn("1 unvollständig", text)
-        self.assertIn("Ollama Modelle:", text)
-        self.assertIn("mistral-small-4-oc", text)
-        self.assertIn("vLLM Tage:", text)
-        self.assertIn("bekannt gespart (Teilsumme): 0.0030€", text)
-        # Nur total + Ollama + vLLM: Modell- und Tagesdetails dürfen die Summen
-        # nicht noch einmal zur kombinierten PGX-Teilsumme addieren.
-        self.assertIn("3 Anfr. · 1.0M In · 500k Out · 1 o. Preis", text)
-        self.assertIn("2 Anfr. · 3k In · 200 Out", text)
-        self.assertIn("Ollama 0.0010€ · vLLM 0.0020€", text)
-        self.assertIn("vLLM nur beobachtete Deltas", text)
-        self.assertIn("vLLM Messlücken:", text)
+        self.assertIn("Kosten heute", text)
+        self.assertIn("Kosten diese Woche", text)
+        self.assertIn("Kosten gesamt", text)
+        self.assertIn("O 0.0010€ + v 0.0020€", text)
+        self.assertIn("≥0.0030€", text)
+        self.assertIn("Teilsumme · Boot", text)
+        self.assertIn("2 Lücken", text)
+        self.assertNotIn("Ollama Modelle:", text)
+        self.assertNotIn("vLLM Tage:", text)
+        self.assertNotIn("{RST}", text)
 
     def test_vllm_renderer_uses_fresh_ollama_history_once(self):
         o_history, v_history = self.histories()
@@ -726,17 +795,17 @@ class RendererTests(unittest.TestCase):
                 mock.patch.object(vllm.sys, "stdout", new=output):
             vllm.render(self.vllm_monitor(v_history))
         text = output.getvalue()
-        self.assertIn("API-Gegenwert heute", text)
-        self.assertIn("1.0M In · 500k Out", text)
-        self.assertIn("Ollama Modelle:", text)
-        self.assertIn("vLLM Modelle:", text)
-        self.assertIn("bekannt gespart (Teilsumme): 0.0030€", text)
-        self.assertIn("3 Anfr. · 1.0M In · 500k Out · 1 o. Preis", text)
+        self.assertIn("Kosten heute", text)
+        self.assertIn("Kosten diese Woche", text)
+        self.assertIn("Kosten gesamt", text)
+        self.assertIn("O 0.0010€ + v 0.0020€", text)
+        self.assertIn("≥0.0030€", text)
         self.assertNotIn("9.0000€", text)
-        self.assertIn("Heute enthält 2 nicht zuordenbare", text)
+        self.assertNotIn("Ollama Modelle:", text)
+        self.assertNotIn("{RST}", text)
         collector.start.assert_called_once_with()
 
-    def test_vllm_renderer_explains_missing_snapshots(self):
+    def test_vllm_renderer_marks_missing_histories(self):
         history = vllm._new_history()
         collector = mock.Mock()
         collector.current.return_value = {}
@@ -747,9 +816,11 @@ class RendererTests(unittest.TestCase):
                 mock.patch.object(vllm.sys, "stdout", new=output):
             vllm.render(self.vllm_monitor(history))
         text = output.getvalue()
-        self.assertIn("Noch keine vLLM-Snapshots", text)
-        self.assertIn("vLLM: keine Snapshots", text)
-        self.assertIn("Ollama: keine Journalwerte verfügbar", text)
+        self.assertIn("Kosten heute", text)
+        self.assertIn("Kosten diese Woche", text)
+        self.assertIn("Kosten gesamt", text)
+        self.assertIn("O … + v …", text)
+        self.assertNotIn("{RST}", text)
 
 
 class UsageTrackerTests(unittest.TestCase):

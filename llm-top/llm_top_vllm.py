@@ -13,6 +13,7 @@ import time
 import urllib.request
 from collections import deque
 
+import llm_top_common as common
 from llm_top_common import BOLD, CYN, DIM, GRN, RED, RST, YEL
 from llm_top_common import cached_price_of, control_hint, eur, price_of, short, system_header, tok, token_cost
 
@@ -107,6 +108,318 @@ def number(value, default=0.0):
     return default if value is None else value
 
 
+COUNTER_METRICS = {
+    "prompt": "vllm:prompt_tokens_total",
+    "cached": "vllm:prompt_tokens_cached_total",
+    "generation": "vllm:generation_tokens_total",
+    "requests": "vllm:request_success_total",
+}
+
+
+def process_start(samples):
+    """Serverstart aus dem Prozess-Metric; ohne ihn keine sicheres Delta."""
+    for (name, labels), value in samples.items():
+        if name == "process_start_time_seconds" and not labels:
+            return value
+    return None
+
+
+def counter_snapshot(samples, now, start=None):
+    """Nur die für Kosten nötigen aggregated Counter als persistierbaren Snapshot."""
+    counters = []
+    for group in metric_groups(samples):
+        values = {}
+        for key, name in COUNTER_METRICS.items():
+            value = metric_sum(samples, name, group)
+            if value is not None:
+                values[key] = value
+        if values:
+            counters.append({
+                "model": group[0], "engine": group[1], **values,
+            })
+    return {"ts": now, "start": start, "counters": counters}
+
+
+def _usage(value):
+    result = common.empty_usage()
+    if isinstance(value, dict):
+        for key in common.USAGE_KEYS:
+            try:
+                result[key] = float(value.get(key, result[key]))
+            except (TypeError, ValueError):
+                pass
+    return result
+
+
+def _new_history():
+    return {
+        "version": 2,
+        "boot": common.boot_time(),
+        "total": common.empty_usage(),
+        "models": {},
+        "days": {},
+        "day_gaps": {},
+        "first": None,
+        "last": None,
+        "coverage": {
+            "first": None, "last": None, "snapshots": 0,
+            "restarts": 0, "boundaries": 0, "new_groups": 0,
+            "missing_groups": 0, "incomplete": 0, "baselines": 0,
+        },
+        "last_snapshot": None,
+    }
+
+
+def _normalize_history(state):
+    result = _new_history()
+    if not isinstance(state, dict):
+        return result
+    result["boot"] = state.get("boot", result["boot"])
+    result["total"] = _usage(state.get("total"))
+    for key in ("models", "days"):
+        values = state.get(key)
+        if isinstance(values, dict):
+            result[key] = {
+                str(name): _usage(usage) for name, usage in values.items()
+            }
+    gaps = state.get("day_gaps")
+    if isinstance(gaps, dict):
+        result["day_gaps"] = {
+            str(date): int(value) for date, value in gaps.items()
+            if isinstance(value, (int, float)) and value > 0
+        }
+    coverage = state.get("coverage")
+    if isinstance(coverage, dict):
+        result["coverage"].update({
+            key: coverage.get(key, value)
+            for key, value in result["coverage"].items()
+        })
+    for key in ("first", "last"):
+        result[key] = state.get(key)
+    snapshot = state.get("last_snapshot")
+    result["last_snapshot"] = snapshot if isinstance(snapshot, dict) else None
+    return result
+
+
+def _snapshot_groups(snapshot):
+    if not isinstance(snapshot, dict):
+        return {}
+    return {
+        (item.get("model", "?"), item.get("engine", "?")): item
+        for item in snapshot.get("counters", [])
+        if isinstance(item, dict)
+    }
+
+
+def _counter_delta(before, after, key, required=True):
+    """Einen nichtnegativen Counter-Delta liefern; None bedeutet unbekannt."""
+    old = before.get(key)
+    new = after.get(key)
+    if old is None and new is None:
+        return 0.0 if not required else None
+    if old is None or new is None:
+        return None
+    delta = new - old
+    return delta if delta >= 0 else None
+
+
+def _add_history_usage(history, usage, model, date=None):
+    common.add_usage(history["total"], usage)
+    model_usage = _usage(history["models"].get(model))
+    common.add_usage(model_usage, usage)
+    history["models"][model] = model_usage
+    if date is not None:
+        day_usage = _usage(history["days"].get(date))
+        common.add_usage(day_usage, usage)
+        history["days"][date] = day_usage
+
+
+class UsageTracker:
+    """Persistente vLLM-Deltas für Heute und die verfügbare PGX-Historie.
+
+    Ein erster Snapshot ist nur eine Baseline. Erst zwei Snapshots desselben
+    Serverstarts liefern einen Delta. Dadurch werden weder alte Serverzähler
+    noch ein Neustart als neue lokale Nutzung erfunden.
+    """
+
+    def __init__(self, state=None):
+        self.state = _normalize_history(
+            common.load_current_state("vllm-history") if state is None else state
+        )
+        self.previous = self.state.get("last_snapshot")
+        self._last_save = 0.0
+        self.save_error = None
+
+    def _save(self, now, force=False):
+        if not force and now - self._last_save < 2.0:
+            return
+        try:
+            common.save_state("vllm-history", self.state)
+            self.save_error = None
+        except OSError as error:
+            # Eine nicht schreibbare State-Datei darf die Live-Anzeige nicht
+            # zum Fehler machen; die Werte bleiben im Speicher verfügbar.
+            self.save_error = str(error)
+        self._last_save = now
+
+    def save(self):
+        self._save(time.time(), force=True)
+
+    def _mark_day_gap(self, date):
+        if date:
+            self.state["day_gaps"][date] = self.state["day_gaps"].get(date, 0) + 1
+
+    def _record_deltas(self, before_snapshot, after_snapshot, date=None):
+        before = _snapshot_groups(before_snapshot)
+        after = _snapshot_groups(after_snapshot)
+        coverage = self.state["coverage"]
+        gap = False
+        for group in before.keys() - after.keys():
+            coverage["missing_groups"] += 1
+            gap = True
+        for model, engine in after:
+            if (model, engine) not in before:
+                coverage["new_groups"] += 1
+                gap = True
+                continue
+        for (model, engine), current in after.items():
+            previous = before.get((model, engine))
+            if previous is None:
+                continue
+            deltas = {
+                key: _counter_delta(previous, current, key, required=key != "cached")
+                for key in COUNTER_METRICS
+            }
+            # Ein negativer Zähler oder eine neu fehlende Metrik macht das
+            # ganze Gruppen-Delta unsicher; kein Teil davon wird geschätzt.
+            if any(value is None for value in deltas.values()):
+                if any(
+                    key in previous and key in current
+                    and current[key] < previous[key]
+                    for key in COUNTER_METRICS
+                ):
+                    coverage["restarts"] += 1
+                else:
+                    coverage["incomplete"] += 1
+                gap = True
+                continue
+            activity = any(
+                deltas[key]
+                for key in ("prompt", "cached", "generation", "requests")
+            )
+            if not activity:
+                continue
+            usage = common.empty_usage()
+            requests = deltas["requests"]
+            usage["n"] = requests
+            usage["in"] = deltas["prompt"]
+            usage["out"] = deltas["generation"]
+            if model == "?":
+                usage["unknown"] = max(1, int(round(requests)))
+            cached = deltas["cached"]
+            if cached > deltas["prompt"]:
+                usage["incomplete"] = 1
+                coverage["incomplete"] += 1
+                cost = None
+                gap = True
+            else:
+                cost = common.token_cost(
+                    deltas["prompt"], deltas["generation"],
+                    common.price_of(model), common.cached_price_of(model), cached,
+                )
+            if cost is None:
+                usage["unpriced"] = max(1, int(round(requests)))
+            else:
+                usage["eur"] = cost
+            _add_history_usage(self.state, usage, model, date)
+        if gap and date:
+            self._mark_day_gap(date)
+
+    def add(self, samples, now=None, server_start=None):
+        """Einen Metrikstand verarbeiten und das Snapshot persistent machen."""
+        now = time.time() if now is None else now
+        start = process_start(samples) if server_start is None else server_start
+        current = counter_snapshot(samples, now, start)
+        new_date = time.strftime("%Y-%m-%d", time.localtime(now))
+        if not current["counters"]:
+            # Ohne vollständige Counter ist auch das nächste Delta unsicher.
+            # Den alten Snapshot daher nicht als Fortsetzung verwenden und
+            # diese Unsicherheit auch persistent machen.
+            if self.previous is not None or self.state["coverage"]["snapshots"]:
+                self.state["coverage"]["incomplete"] += 1
+                self._mark_day_gap(new_date)
+            self.previous = None
+            self.state["last_snapshot"] = None
+            self._save(now, force=True)
+            return None
+        coverage = self.state["coverage"]
+        if coverage["first"] is None:
+            coverage["first"] = now
+            self.state["first"] = now
+        coverage["last"] = now
+        self.state["last"] = now
+        coverage["snapshots"] += 1
+        previous = self.previous
+        valid_previous = (
+            isinstance(previous, dict)
+            and isinstance(previous.get("ts"), (int, float))
+        )
+        old_date = new_date
+        if valid_previous:
+            old_date = time.strftime(
+                "%Y-%m-%d", time.localtime(previous["ts"])
+            )
+        if not valid_previous:
+            # Der erste Snapshot ist nur eine Baseline. Ohne ihn lassen sich
+            # weder Serverstart- noch Mitternachtswerte rekonstruieren.
+            if previous is not None:
+                coverage["incomplete"] += 1
+            coverage["baselines"] += 1
+            self._mark_day_gap(new_date)
+        elif (
+            previous.get("start") is not None
+            and start is not None
+            and previous.get("start") == start
+            and now >= previous["ts"]
+        ):
+            if old_date == new_date:
+                self._record_deltas(previous, current, new_date)
+            else:
+                # Die Gesamt- und Modellsumme enthält nur den beobachteten
+                # Delta. Für den Tag ist die Aufteilung vor/nach Mitternacht
+                # jedoch unbekannt und wird deshalb nicht geschätzt.
+                self._record_deltas(previous, current)
+                coverage["boundaries"] += 1
+                self._mark_day_gap(old_date)
+                self._mark_day_gap(new_date)
+        else:
+            if (
+                previous.get("start") is not None
+                and start is not None
+                and previous.get("start") != start
+            ):
+                coverage["restarts"] += 1
+            else:
+                coverage["incomplete"] += 1
+            # Auch die nicht zuordenbare Zeit kann Heute unvollständig machen.
+            self._mark_day_gap(new_date)
+        self.previous = current
+        self.state["last_snapshot"] = current
+        self._save(now, force=not valid_previous)
+        return current
+
+    def today(self, date=None):
+        date = date or time.strftime("%Y-%m-%d")
+        return _usage(self.state["days"].get(date))
+
+    def today_gap(self, date=None):
+        date = date or time.strftime("%Y-%m-%d")
+        return self.state["day_gaps"].get(date, 0)
+
+    def history(self):
+        return self.state
+
+
 def spec_acceptance(samples, group):
     accepted = metric_sum(samples, "vllm:spec_decode_num_accepted_tokens_total", group)
     drafted = metric_sum(samples, "vllm:spec_decode_num_draft_tokens_total", group)
@@ -181,6 +494,7 @@ class Monitor:
         self.url = url.rstrip("/")
         self.api_key = api_key if api_key is not None else os.environ.get("VLLM_API_KEY")
         self.tracker = RateTracker()
+        self.usage = UsageTracker()
         self.samples = {}
         self.models = []
         self.version = ""
@@ -224,6 +538,7 @@ class Monitor:
             raise ValueError("keine lesbaren Prometheus-Samples")
         self.samples = samples
         self.tracker.add(samples, time.monotonic())
+        self.usage.add(samples, time.time())
         self.error = None
         if time.monotonic() - self.last_metadata > 15:
             self.refresh_metadata()
@@ -324,33 +639,40 @@ def render(monitor, notice=None):
         f"{BOLD}Σ {total_running:.0f} laufend · {total_waiting:.0f} wartend · "
         f"Out {output_text} t/s · Prefill {prefill_text} t/s{RST}"
     )
-    total_requests = number(metric_sum(monitor.samples, "vllm:request_success_total"))
-    total_prompt = number(metric_sum(monitor.samples, "vllm:prompt_tokens_total"))
-    total_generation = number(metric_sum(monitor.samples, "vllm:generation_tokens_total"))
+    today = monitor.usage.today()
+    today_date = time.strftime("%Y-%m-%d")
+    today_gap = monitor.usage.today_gap(today_date)
     lines.append(
-        f"Zähler seit vLLM-Start: {tok(total_prompt)} In · "
-        f"{tok(total_generation)} Out · {int(total_requests)} Anfr."
+        f"API-Gegenwert heute {CYN}{eur(today['eur']):>9}{RST}  "
+        f"{int(round(today['n']))} Anfr."
     )
+    lines.append(
+        f"Token-Werte heute   {tok(today['in'])} In · "
+        f"{tok(today['out'])} Out"
+    )
+    notes = common.usage_notes(today)
+    if notes:
+        lines.append(f"{YEL}{notes}{RST}")
+    if not monitor.usage.history().get("coverage", {}).get("snapshots"):
+        lines.append("Noch keine vLLM-Snapshots; Tageswerte nicht rückgeregelt.")
+    elif today_gap:
+        lines.append(
+            f"{YEL}Heute enthält {today_gap} nicht zuordenbare "
+            "Messlücke(n); keine Hochrechnung.{RST}"
+        )
+    else:
+        lines.append("Tageswerte aus beobachteten Zähler-Deltas; Baseline ist nicht gezählt")
+    lines.append("keine Request-/Slot-IDs in /metrics")
+
+    # Die Stundenrate bleibt eine Momentaufnahme aus zwei Metrik-Stichproben.
     cached_metric_present = metric_sum(
         monitor.samples, "vllm:prompt_tokens_cached_total") is not None
     api_hour = 0.0
     live_priced = False
-    api_since_start = 0.0
-    since_start_priced = False
     for row in rows:
         group = (row["model"], row["engine"])
         prices = price_of(row["model"])
         cached_price = cached_price_of(row["model"])
-        prompt = metric_sum(monitor.samples, "vllm:prompt_tokens_total", group)
-        generation = metric_sum(
-            monitor.samples, "vllm:generation_tokens_total", group)
-        cached = metric_sum(
-            monitor.samples, "vllm:prompt_tokens_cached_total", group)
-        cost = token_cost(prompt, generation, prices, cached_price, cached)
-        if cost is not None:
-            api_since_start += cost
-            since_start_priced = True
-
         live_cached = None
         if cached_metric_present:
             live_cached = monitor.tracker.rate(
@@ -374,15 +696,7 @@ def render(monitor, notice=None):
                 live_priced = True
 
     api_text = eur(api_hour) + "/h" if live_priced else "–"
-    lines.append(
-        f"API-Gegenwert jetzt {CYN}{api_text:>9}{RST}"
-    )
-    lines.append("keine Request-/Slot-IDs in /metrics")
-    since_start_text = eur(api_since_start) if since_start_priced else "–"
-    lines.append(
-        f"API-Gegenwert seit Start {CYN}{since_start_text:>9}{RST}"
-    )
-    lines.append("Token-Zähler seit vLLM-Start")
+    lines.append(f"API-Gegenwert jetzt {CYN}{api_text:>9}{RST}")
     lines.append("")
 
     lines.append(f"{BOLD}Abgeschlossene Requests (aggregiert seit vLLM-Start){RST}")
@@ -405,6 +719,21 @@ def render(monitor, notice=None):
         lines.append("–")
     lines.append("PP/s = Prefill-Tokens / Prefill-Zeit;")
     lines.append("Out t/s = harmonisches Mittel der Request-Werte.")
+
+    # Die Ollama-Historie wird bei Bedarf im separaten Prozess aus dem Journal
+    # gelesen. Ein frisch gelesener Stand hat Vorrang vor dem persistent
+    # gespeicherten Stand; beim Backendwechsel wird nichts doppelt gezählt.
+    from llm_top_ollama import history_collector
+    collector = history_collector()
+    collector.start()
+    ollama_history = collector.current()
+    lines.append("")
+    lines.append(f"{BOLD}Kostenstatistik (aktueller PGX-Boot){RST}")
+    lines.extend(common.history_summary(
+        ollama_history, monitor.usage.history(), details=True
+    ))
+    if collector.error:
+        lines.append(f"{YEL}Ollama-Historie: {collector.error}{RST}")
     # Dezent abgesetzt ganz unten: nur die zwei Wechsel-Tastenkombinationen.
     lines.append("")
     lines.append(control_hint())
@@ -434,7 +763,7 @@ class VllmBackend:
         render(self.monitor, self.notice)
 
     def close(self):
-        pass
+        self.monitor.usage.save()
 
     @property
     def failed(self):

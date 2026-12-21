@@ -6,9 +6,11 @@ Code, der für beide Ansichten gleich ist: Systemwerte, Modellnamen, Preise und
 Terminalformatierungen.
 """
 import fcntl
+import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 
 
@@ -52,13 +54,24 @@ def control_hint():
 
 
 def base_name(name):
-    """Hugging-Face-Namen auf den eigentlichen Modellnamen reduzieren."""
+    """Hugging-Face- und Ollama-Registry-Namen vereinfachen."""
+    registry = re.match(
+        r"^registry\.ollama\.ai/(?:[^/]+/)*(.+)$", name, re.I
+    )
+    if registry:
+        name = registry.group(1)
     match = re.match(
         r"^(?:hf\.co|huggingface\.co)/[^/]+/(.+?)(?:-GGUF)?(?::.*)?$",
         name,
         re.I,
     )
     return match.group(1) if match else name
+
+
+def _price_names(name):
+    """Mögliche Schlüssel ohne Registry- beziehungsweise Namespace-Präfix."""
+    normalized = base_name(name).lower()
+    return normalized, normalized.rsplit("/", 1)[-1]
 
 
 def short(name):
@@ -75,19 +88,19 @@ def short(name):
 
 def price_of(name):
     """Den hinterlegten Preis für einen Modellnamen Präfix finden."""
-    normalized = base_name(name).lower()
-    for key, prices in PRICES.items():
-        if normalized.startswith(key.lower()):
-            return prices
+    for normalized in _price_names(name):
+        for key, prices in PRICES.items():
+            if normalized.startswith(key.lower()):
+                return prices
     return None
 
 
 def cached_price_of(name):
     """Den Preis für gecachte Input-Tokens, falls hinterlegt."""
-    normalized = base_name(name).lower()
-    for key, price in CACHED_PRICES.items():
-        if normalized.startswith(key.lower()):
-            return price
+    for normalized in _price_names(name):
+        for key, price in CACHED_PRICES.items():
+            if normalized.startswith(key.lower()):
+                return price
     return None
 
 
@@ -100,7 +113,9 @@ def token_cost(prompt, generation, prices, cached_price=None, cached_prompt=0):
     """
     if prices is None or prompt is None or generation is None:
         return None
-    cached_prompt = max(0, min(prompt, cached_prompt or 0))
+    cached_prompt = cached_prompt or 0
+    if cached_prompt < 0 or cached_prompt > prompt:
+        return None
     if cached_prompt and cached_price is None:
         return None
     cached_price = prices[0] if cached_price is None else cached_price
@@ -261,6 +276,249 @@ def bar(percent, width=10):
 def eur(value):
     """Einen Eurobetrag kompakt formatieren."""
     return f"{value:.4f}€" if value < 1 else f"{value:.2f}€"
+
+
+USAGE_KEYS = ("n", "in", "out", "eur", "unpriced", "unknown", "incomplete")
+
+
+def empty_usage():
+    """Leere Zähler für eine fragt-, modell- oder zeitraumbezogene Auswertung."""
+    return {key: 0.0 if key == "eur" else 0 for key in USAGE_KEYS}
+
+
+def add_usage(target, source):
+    """Alle Zähler einer Quelle zu einer Zielsumme addieren."""
+    for key in USAGE_KEYS:
+        target[key] = target.get(key, 0) + source.get(key, 0)
+    return target
+
+
+def state_path(name):
+    """Pfad für eine kleine, nicht sensible llm-top-Historie im XDG-State."""
+    root = os.environ.get(
+        "LLM_TOP_STATE_DIR", os.path.expanduser("~/.local/state/llm-top")
+    )
+    return os.path.join(root, name + ".json")
+
+
+def load_state(name):
+    """Einen zuvor gespeicherten Statistikstand lesen; beschädigte Daten ignorieren."""
+    try:
+        with open(state_path(name), encoding="utf-8") as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_state(name, value):
+    """Statistik atomar speichern, damit ein Neustart kein JSON-Teilstand übernimmt."""
+    path = state_path(name)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, prefix=".llm-top-",
+            delete=False,
+        ) as handle:
+            temporary = handle.name
+            json.dump(value, handle, ensure_ascii=False, sort_keys=True)
+            handle.write("\n")
+        os.replace(temporary, path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def boot_time():
+    """Unix-Zeitstempel des aktuellen Systemstarts, falls lesbar."""
+    try:
+        with open("/proc/stat", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("btime "):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def load_current_state(name):
+    """Nur einen persistent gespeicherten Stand des aktuellen PGX-Boots laden."""
+    value = load_state(name)
+    boot = boot_time()
+    if value and boot is not None and value.get("boot") != boot:
+        return {}
+    return value
+
+
+def _source_usage(history):
+    if not isinstance(history, dict):
+        return empty_usage()
+    total = history.get("total")
+    return total if isinstance(total, dict) else empty_usage()
+
+
+def _history_range(history, ollama=False):
+    if not isinstance(history, dict):
+        return None
+    if ollama:
+        first = history.get("journal_first")
+        last = history.get("journal_last")
+        if first is None:
+            first = history.get("first")
+        if last is None:
+            last = history.get("last")
+    else:
+        coverage = history.get("coverage") or {}
+        first = coverage.get("first")
+        last = coverage.get("last")
+        if first is None:
+            first = history.get("first")
+        if last is None:
+            last = history.get("last")
+    if first is None or last is None:
+        return None
+    return (
+        time.strftime("%d.%m. %H:%M", time.localtime(first)),
+        time.strftime("%d.%m. %H:%M", time.localtime(last)),
+    )
+
+
+def _boot_label(value):
+    return time.strftime("%d.%m. %H:%M", time.localtime(value))
+
+
+def usage_notes(usage):
+    """Kurze Hinweise auf nicht bewertbare Requests für eine Anzeige."""
+    notes = []
+    for key, label in (
+        ("unpriced", "o. Preis"), ("unknown", "Modell unbekannt"),
+        ("incomplete", "unvollständig"),
+    ):
+        value = int(round(usage.get(key, 0) or 0))
+        if value:
+            notes.append(f"{value} {label}")
+    return " · ".join(notes)
+
+
+def _vllm_has_snapshots(history):
+    """Ob für vLLM überhaupt Messpunkte und damit Deltas vorliegen."""
+    if not isinstance(history, dict):
+        return False
+    coverage = history.get("coverage") or {}
+    try:
+        return float(coverage.get("snapshots", 0) or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def history_summary(ollama_history=None, vllm_history=None, details=False):
+    """Kombinierte PGX-Summe mit ausdrücklicher Datenabdeckung.
+
+    ``details=True`` ergänzt alle modell- und tagesbezogenen Werte. Nur Werte
+    aus dem aktuellen PGX-Boot werden kombiniert; vLLM-Werte bestehen aus
+    beobachteten Deltas und werden nicht auf fehlende Zeiträume hochgerechnet.
+    """
+    ollama_usage = _source_usage(ollama_history)
+    vllm_available = _vllm_has_snapshots(vllm_history)
+    vllm_usage = _source_usage(vllm_history) if vllm_available else empty_usage()
+    total = empty_usage()
+    add_usage(total, ollama_usage)
+    add_usage(total, vllm_usage)
+    if not ollama_history and not vllm_history:
+        return ["PGX Langzeit: Historie wird geladen …"]
+    boot = None
+    for candidate in (ollama_history, vllm_history):
+        if isinstance(candidate, dict) and candidate.get("boot") is not None:
+            boot = candidate["boot"]
+            break
+    heading = "PGX Langzeit"
+    if boot is not None:
+        heading += f" seit {_boot_label(boot)}"
+    lines = [
+        f"{heading} – bekannt gespart (Teilsumme): {eur(total['eur'])}",
+        f"{int(round(total['n']))} Anfr. · {tok(total['in'])} In · "
+        f"{tok(total['out'])} Out · {int(round(total['unpriced']))} o. Preis",
+        f"Ollama {eur(ollama_usage['eur'])} · vLLM {eur(vllm_usage['eur'])}",
+        "Nur bekannte Werte; fehlende Perioden werden nicht hochgerechnet",
+    ]
+    ranges = []
+    ollama_range = _history_range(ollama_history, ollama=True)
+    vllm_range = _history_range(vllm_history) if vllm_available else None
+    if ollama_range:
+        ranges.append(f"Ollama-Journal {ollama_range[0]}–{ollama_range[1]}")
+    if vllm_range:
+        ranges.append(f"vLLM-Messung {vllm_range[0]}–{vllm_range[1]}")
+    if ranges:
+        lines.append(" · ".join(ranges))
+    if ollama_history and not ollama_range:
+        lines.append("Ollama: Journal wird geladen …")
+    elif not ollama_history:
+        lines.append("Ollama: keine Journalwerte verfügbar")
+    if vllm_available:
+        coverage = vllm_history.get("coverage", {})
+        gaps = sum(
+            int(coverage.get(key, 0) or 0)
+            for key in (
+                "baselines", "boundaries", "restarts", "incomplete",
+                "new_groups", "missing_groups",
+            )
+        )
+        if not gaps:
+            gaps = sum(
+                int(value or 0)
+                for value in vllm_history.get("day_gaps", {}).values()
+            )
+        lines.append(
+            "vLLM nur beobachtete Deltas; Neustart-/Tageslücken nicht geschätzt"
+            + (f" · {gaps} Lücken" if gaps else "")
+        )
+    else:
+        lines.append("vLLM: keine Snapshots; keine Rückrechnung")
+    if total["unknown"]:
+        lines.append(f"{int(round(total['unknown']))} Modell unbekannt")
+    if total["incomplete"]:
+        lines.append(f"{int(round(total['incomplete']))} unvollständig")
+    if details:
+        lines.extend(history_details(ollama_history, vllm_history))
+    return lines
+
+
+def history_details(ollama_history=None, vllm_history=None):
+    """Alle gespeicherten Modell- und Tageswerte für eine ausführliche Ausgabe."""
+    lines = []
+    for label, candidate in (("Ollama", ollama_history), ("vLLM", vllm_history)):
+        if not isinstance(candidate, dict):
+            continue
+        models = candidate.get("models") or {}
+        if models:
+            lines.append(f"{label} Modelle:")
+            for name, usage in sorted(models.items()):
+                text = (
+                    f"  {name}: {eur(usage.get('eur', 0))} · "
+                    f"{int(round(usage.get('n', 0)))} Anfr. · "
+                    f"{tok(usage.get('in', 0))} In · {tok(usage.get('out', 0))} Out"
+                )
+                notes = usage_notes(usage)
+                lines.append(text + (f" · {notes}" if notes else ""))
+        days = candidate.get("days") or {}
+        if days:
+            lines.append(f"{label} Tage:")
+            for date, usage in sorted(days.items()):
+                text = (
+                    f"  {date}: {eur(usage.get('eur', 0))} · "
+                    f"{int(round(usage.get('n', 0)))} Anfr. · "
+                    f"{tok(usage.get('in', 0))} In · {tok(usage.get('out', 0))} Out"
+                )
+                notes = usage_notes(usage)
+                lines.append(text + (f" · {notes}" if notes else ""))
+        day_gaps = candidate.get("day_gaps") or {}
+        if day_gaps:
+            lines.append(f"{label} Messlücken:")
+            for date, count in sorted(day_gaps.items()):
+                lines.append(f"  {date}: {int(count)} nicht zuordenbare Periode(n)")
+    return lines
 
 
 _service_status = {"time": 0.0, "value": None}

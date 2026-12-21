@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Ollama-Backend für llm-top: Token-Raten aus den llama-server-Logs.
 
-Liest `journalctl -fu ollama` (ab Mitternacht) und zeigt pro Modell und Slot (parallele Anfrage):
+Liest `journalctl -fu ollama` seit dem aktuellen PGX-Boot und zeigt pro Modell und Slot (parallele Anfrage):
   - Prefill (Prompt-Verarbeitung) mit Fortschritt und t/s
   - Generierung: aktuelle t/s (letzte 3 s) und Durchschnitt
   - Summe aller Slots = Gesamtdurchsatz der Maschine
 und darunter die zuletzt abgeschlossenen Anfragen, jeweils mit dem Preis, den dieselben
 Tokens bei einem Cloud-API-Anbieter kosten würden (Preise in PRICES), plus die API-Kosten von heute.
+Die Langzeitstatistik ist eine bekannte Teilsumme und kein vollständiger historischer PGX-Wert.
 Dazu im Kopf: RAM-Auslastung, Netzwerk-Auslastung (Rx/Tx-Rate des Defaultroute-Interfaces) und GPU-Daten.
 
 Aufruf:  python3 llm-top.py --backend ollama      (Strg+C beendet)
@@ -58,11 +59,29 @@ RE_INIT = re.compile(r"init sampler")  # Prompt fertig eingelesen -> Generierung
 RE_STOP = re.compile(r"stop processing: n_tokens\s*=\s*(\d+)")
 RE_SLOTLINE = (RE_NEW, RE_INIT, RE_PP, RE_GEN, RE_PEVAL, RE_EVAL, RE_DRAFT, RE_STOP)
 
+def blank_usage():
+    """Leere Zähler für eine Request- oder Zeitraumauswertung."""
+    return common.empty_usage()
+
+
 slots = {}            # (modell, slot-id) -> dict
 done = deque(maxlen=8)
 pending = {}          # (slot-id, task) -> dict mit Abschlusswerten
-today = {"date": time.strftime("%Y-%m-%d"), "n": 0, "in": 0, "out": 0, "eur": 0.0, "unpriced": 0}
+request_serial = {}   # (slot-id, task) -> fortlaufende Request-Lifecycle-ID
+seen_completions = set()  # (slot, task, Lifecycle, Zeit, Tokens)
+completed_at = {}     # (slot-id, task) -> Zeitstempel des letzten Stopps
+# Nur ein begrenzter Überlappungspuffer: Dadurch können auch doppelte
+# Runner-/Progress-Zeilen den Parserzustand nicht erneut verändern.
+seen_lines = set()
+seen_line_order = deque()
+LINE_CACHE_SIZE = 4096
+today = dict(blank_usage(), date=time.strftime("%Y-%m-%d"))
 START = time.time()
+history = {
+    "total": blank_usage(), "models": {}, "days": {},
+    "boot": common.boot_time(), "first": None, "last": None,
+    "journal_first": None, "journal_last": None, "errors": 0,
+}
 
 # --- Welche Logzeile gehört zu welchem Modell? ---------------------------------------------------
 # Alle llama-server-Runner schreiben ins selbe Log, ohne Modellnamen.
@@ -81,6 +100,7 @@ assigned = {}         # (slot-id, task) -> modellname, einmal beim Start der Anf
 _blob_names = {}      # sha256-Digest der Modelldatei -> "name:tag"
 _learned = {}         # dito, aus dem Log gelernt (bleibt beim Neuladen von _blob_names erhalten)
 _last_poll = 0.0
+_history_offline = False
 
 
 def api(path, body=None):
@@ -89,18 +109,23 @@ def api(path, body=None):
         return json.load(resp)
 
 
-def blob_names():
-    """Ordnet jeder Modelldatei (Blob) ihren Ollama-Namen zu: über die API (/api/show -> FROM),
-    ersatzweise über die Manifeste. Lädt kein Modell."""
+def blob_names(use_api=True):
+    """Ordnet Modelldateien (Blobs) ihren Ollama-Namen zu.
+
+    Bei der historischen Auswertung wird bewusst nur auf Manifeste und die
+    im Journal gelernten Namen zurückgegriffen. So werden keine laufenden
+    Modelle oder API-Anfragen für die Langzeitstatistik benötigt.
+    """
     names = {}
-    try:
-        for m in api("/api/tags").get("models", []):
-            mf = api("/api/show", {"model": m["name"]}).get("modelfile", "")
-            f = re.search(r"^FROM \S*/(sha256-[0-9a-f]+)", mf, re.M)
-            if f:
-                names[f.group(1)] = m["name"]
-    except Exception:
-        pass
+    if use_api:
+        try:
+            for m in api("/api/tags").get("models", []):
+                mf = api("/api/show", {"model": m["name"]}).get("modelfile", "")
+                f = re.search(r"^FROM \S*/(sha256-[0-9a-f]+)", mf, re.M)
+                if f:
+                    names[f.group(1)] = m["name"]
+        except Exception:
+            pass
     for f in glob.glob(os.path.join(MANIFESTS, "**", "*"), recursive=True):
         if not os.path.isfile(f):
             continue
@@ -120,6 +145,8 @@ def name_of_blob(blob):
     global _blob_names
     if blob in _learned:
         return _learned[blob]
+    if _history_offline:
+        return _blob_names.get(blob, "?")
     if blob and blob not in _blob_names and time.time() - _blob_names.get("_t", 0) > 30:
         _blob_names = blob_names()
         _blob_names["_t"] = time.time()  # gelöschte Modelle nicht ständig neu suchen
@@ -190,7 +217,7 @@ def track_runner(msg):
         # gelöschte Modelle benennen, deren Modelldatei die API nicht mehr kennt.
         m = re.search(r"model=(\S+)", msg)
         if m:
-            name = re.sub(r"^registry\.ollama\.ai/library/", "", m.group(1))
+            name = base_name(m.group(1))
             log_runners[-1]["name"] = name
             if log_runners[-1]["blob"]:
                 _learned[log_runners[-1]["blob"]] = name
@@ -217,21 +244,44 @@ def model_of(sid, task, live, is_new):
     """Modell einer Anfrage. Wird beim Start ("new prompt") einmal festgelegt und dann beibehalten,
     weil (slot-id, task) bei mehreren Runnern nacheinander mehrfach vorkommen kann."""
     key = (sid, task)
-    if key in assigned:
-        return assigned[key]
-    m = None
-    if live:
-        if is_new or key not in task_model:
-            if time.time() - _last_poll > (0.05 if is_new else 0.2):  # frisch nachfragen (gedrosselt)
-                poll_slots()
-        m = task_model.get(key)
-        if m is not None and m not in {r["name"] for r in runners}:  # Mapping auf entladenes Modell verwerfen
-            m = None
-        if m is None and len(runners) == 1:
-            m = runners[0]["name"]
-    m = m or guess_model.get(key) or "?"
+    current = pending.get(key)
+    current_model = current.get("model") if current is not None else None
+    # Eine bereits bekannte Pending-Zuordnung ist für Folgezeilen verbindlich.
+    # So kann eine späte /slots-Abfrage das Modell nicht wieder auf "?" setzen.
+    if not is_new and current_model not in (None, "?"):
+        return current_model
+    assigned_model = assigned.get(key)
     if is_new:
-        assigned[key] = m
+        # Ein neuer Prompt ist ein neuer Lebenszyklus. Alte Zuordnungen
+        # desselben Slot-/Task-Paares dürfen nicht auf ihn wandern.
+        assigned.pop(key, None)
+        task_model.pop(key, None)
+        assigned_model = None
+    if not is_new and assigned_model not in (None, "?"):
+        m = assigned_model
+    else:
+        m = None
+        if live:
+            if is_new or key not in task_model:
+                if time.time() - _last_poll > (0.05 if is_new else 0.2):  # frisch nachfragen (gedrosselt)
+                    poll_slots()
+            m = task_model.get(key)
+            if m is not None and m not in {r["name"] for r in runners}:  # Mapping auf entladenes Modell verwerfen
+                m = None
+            if m is None and len(runners) == 1:
+                m = runners[0]["name"]
+        m = m or guess_model.get(key) or (
+            current_model if current_model not in (None, "?") else
+            assigned_model if assigned_model not in (None, "?") else "?"
+        )
+        # Auch eine erst später bekannte Zuordnung wird dauerhaft für diesen
+        # Request gespeichert. Unbekannt bleibt sie nur solange unbekannt.
+        if m != "?" or is_new:
+            assigned[key] = m
+    # Auch eine erst nach dem ersten Progress bekannt gewordene Zuordnung
+    # gehört zum vorhandenen Request und nicht nur zum nächsten Slot-Eintrag.
+    if current is not None and current_model in (None, "?") and m != "?":
+        current["model"] = m
     return m
 
 
@@ -239,14 +289,69 @@ def slot(model, i):
     return slots.setdefault((model, i), {"state": "idle", "task": None, "ts": 0})
 
 
+def _finish_pending(key, ts):
+    """Einen ohne Stop endenden Request als unvollständig bilanzieren.
+
+    Beim Wechsel derselben Slot-/Task-ID oder am Ende einer isolierten
+    Journal-Auswertung dürfen bekannte Tokenzahlen nicht einfach verloren gehen.
+    Der Request erhält bewusst kein EUR-Gegenwert, da sein Ende unbekannt ist.
+    """
+    info = pending.pop(key, None)
+    if info is None:
+        return
+    info["incomplete"] = True
+    info["task"] = key[1]
+    start = info.get("start", ts)
+    info["time"] = time.strftime("%H:%M:%S", time.localtime(start))
+    count_today(info, start)
+    done.appendleft(info)
+    guess_model.pop(key, None)
+    assigned.pop(key, None)
+
+
+def note_journal(ts):
+    """Zeitliche Abdeckung des gelesenen Journalabschnitts märken."""
+    history["journal_first"] = (
+        ts if history["journal_first"] is None
+        else min(history["journal_first"], ts)
+    )
+    history["journal_last"] = (
+        ts if history["journal_last"] is None
+        else max(history["journal_last"], ts)
+    )
+
+
+def _duplicate_line(raw, key=None, serial=None):
+    """Erkenne identische Journalzeilen aus Baseline und Follow.
+
+    Slot-Folgezellen erhalten die Lifecycle-ID; identische Nachrichten in einem
+    neu startenden Request bleiben dadurch unterscheidbar. Startzeilen werden
+    vor dem Lifecycle-Wechsel geprüft. Ein späterer Prompt mit neuem Zeitstempel
+    darf dieselbe Nachricht wiederverwenden; eine exakte Cursor-Wiederholung
+    wird verworfen. Der Puffer bleibt bewusst begrenzt: Nur eine kurze
+    Cursor-Überschneidung soll erkannt werden.
+    """
+    item = (key, serial, raw)
+    if item in seen_lines:
+        return True
+    seen_lines.add(item)
+    seen_line_order.append(item)
+    while len(seen_line_order) > LINE_CACHE_SIZE:
+        seen_lines.discard(seen_line_order.popleft())
+    return False
+
+
 def handle(raw):
+    raw = raw.rstrip("\n")
     m = RE_LINE.match(raw)
     if not m:
         return
     ts, line = float(m.group(1)), m.group(2)
+    note_journal(ts)
     live = ts > START - 5
     if "llama-server" in line or "loaded runners" in line or "Load failed" in line or "template selection" in line:
-        track_runner(line)
+        if not _duplicate_line(raw):
+            track_runner(line)
         return
     if not line.startswith("slot"):
         return
@@ -259,22 +364,93 @@ def handle(raw):
     rest = line[m.end():].lstrip(" |")
     if not any(r.search(rest) for r in RE_SLOTLINE):
         return
+    # Die Slot-Zeile muss vor der Duplikatprüfung ihren Request-Schlüssel
+    # bekommen. Sonst würden identische Nachrichten verschiedener Lebenszyklen
+    # miteinander verwechselt.
     key = (sid, task)
+    g = RE_NEW.search(rest)
+    current = pending.get(key)
+    last_done = completed_at.get(key)
 
-    if (g := RE_NEW.search(rest)) and key not in guess_model:
+    # Nach einem Stop gehören keine Nicht-Startzeilen mehr zum Request. Das
+    # verhindert Phantom-Pending-Einträge durch verspätete Journalzeilen.
+    # Ein neuer Prompt darf dagegen die Task-ID mit demselben Slot wiederverwenden.
+    if last_done is not None:
+        if not g or ts < last_done:
+            return
+
+    # Eine alte Zeile darf einen neueren Request nicht überschreiben. Das
+    # gilt auch für Folgezellen, nicht nur für den Start des Requests.
+    if current is not None and ts < current.get("start", float("-inf")):
+        return
+
+    serial = request_serial.get(key, 0)
+    new_request = False
+    if g:
+        prompt = int(g.group(2))
+        # Dieselbe Startzeile während des offenen Requests ist eine
+        # Cursor-/Format-Überschneidung, kein neuer Request.
+        if (
+            current is not None
+            and ts == current.get("start")
+            and current.get("prompt") == prompt
+        ):
+            return
+        # Auch Startzeilen aus einer Cursor-Überschneidung dürfen nicht erneut
+        # einen Request erzeugen. Ein Prompt nach einem Stop mit einem neueren
+        # Zeitstempel ist dagegen ausdrücklich ein neuer Lebenszyklus. Bei
+        # völlig identischen Zeitstempeln ist eine Wiederholung nicht von einem
+        # neuen Request unterscheidbar; dann wird sicherheitshalber
+        # dedupliziert.
+        # Startzeilen werden lifecycle-unabhängig zwischengespeichert: Der
+        # Cursor liefert sie nach einem bereits gelesenen Request erneut.
+        duplicate_start = _duplicate_line(raw, key)
+        new_after_stop = (
+            current is None and last_done is not None and ts > last_done
+        )
+        if duplicate_start and not new_after_stop:
+            return
+        new_request = True
+    elif _duplicate_line(raw, key, serial):
+        return
+
+    if new_request:
+        if current is not None:
+            _finish_pending(key, ts)
+        completed_at.pop(key, None)
+        # Auch die Runner-Heuristik muss mit dem alten Lebenszyklus enden.
+        # Die Lifecycle-ID verhindert, dass identische Stop-Werte des alten
+        # Requests den neuen Request fälschlich als Duplikat verwerfen.
+        request_serial[key] = serial + 1
+        serial = request_serial[key]
+        # Stop-Tupel gehören zum jeweils aktuellen Lebenszyklus. Alte Einträge
+        # dieses Slot-/Task-Paares sind danach nutzlos und würde der Cache sonst
+        # über die gesamte PGX-Laufzeit wachsen lassen.
+        seen_completions.difference_update(
+            item for item in list(seen_completions)
+            if item[0] == sid and item[1] == task
+        )
+        task_model.pop(key, None)
+        guess_model.pop(key, None)
+        assigned.pop(key, None)
+
+    if g and key not in guess_model:
         r = guess_runner(int(g.group(1)), task)
         if r:
             guess_model[key] = r["name"]
-    model = model_of(sid, task, live, bool(g))
+    model = model_of(sid, task, live, new_request)
     if g and model != "?":  # Task-Zähler des Runners mitführen, auch wenn /slots die Zuordnung lieferte
         for r in reversed(log_runners):
             if r["name"] == model:
                 r["last_task"] = max(r["last_task"], task)
                 break
     s = slot(model, sid)
-    pend = lambda: pending.setdefault(key, {"slot": sid, "model": model})
+    pend = lambda: pending.setdefault(
+        key, {"slot": sid, "model": model, "start": ts}
+    )
 
     if g:
+        pend().setdefault("start", ts)
         pend()["prompt"] = int(g.group(2))
         s.update(state="prefill", task=task, prompt=int(g.group(2)), pp_prog=0.0,
                  pp_tps=None, ts=ts, n_gen=0, tg=None, tg3=None)
@@ -282,41 +458,286 @@ def handle(raw):
         s.update(state="gen", task=task, n_gen=0, tg=None, tg3=None, ts=ts)
     elif (g := RE_PP.search(rest)):
         s.update(state="prefill", task=task, pp_prog=float(g.group(2)), pp_tps=float(g.group(3)), ts=ts)
+        # Auch ohne abschließende Eval-Zeile sind die progress-Werte bekannt.
+        # Sie werden getrennt von den finalen Werten gespeichert und später nur
+        # verwendet, wenn kein finaler Wert vorhanden ist.
+        info = pend()
+        info["pp_progress"] = max(info.get("pp_progress", 0), int(g.group(1)))
     elif (g := RE_GEN.search(rest)):
         s.update(state="gen", task=task, n_gen=int(g.group(1)), tg=float(g.group(2)), tg3=float(g.group(3)), ts=ts)
+        info = pend()
+        info["gen_progress"] = max(info.get("gen_progress", 0), int(g.group(1)))
     elif (g := RE_PEVAL.search(rest)):
         pend()["pp"] = (int(g.group(2)), float(g.group(3)))
     elif (g := RE_EVAL.search(rest)):
         pend()["gen"] = (int(g.group(2)), float(g.group(3)), float(g.group(1)))
     elif (g := RE_DRAFT.search(rest)):
         pend()["draft"] = float(g.group(1))
-    elif RE_STOP.search(rest):
-        info = pending.pop(key, {"slot": sid, "model": model})
+    elif (stop := RE_STOP.search(rest)):
+        completion = (sid, task, serial, ts, int(stop.group(1)))
+        if completion in seen_completions:
+            # Ein doppelt gelesener Stop darf weder einen neuen Pending-Eintrag
+            # löschen noch einen neueren Slot-Zustand verändern.
+            return
+        if current is not None and ts < current.get("start", float("-inf")):
+            return
+        seen_completions.add(completion)
+        info = pending.pop(key, {"slot": sid, "model": model, "start": ts})
         info["task"], info["time"] = task, time.strftime("%H:%M:%S", time.localtime(ts))
-        if "gen" in info:
-            count_today(info, ts)
+        completed_at[key] = ts
+        # Jeder Stop ist ein abgeschlossener Request-Lebenszyklus – auch ohne
+        # eval-Zeile (Prefill-only oder Abbruch). Bekannte Tokens bleiben erhalten,
+        # während request_usage() fehlende Werte als unvollständig markiert.
+        count_today(info, ts)
         done.appendleft(info)
         guess_model.pop(key, None)
         assigned.pop(key, None)
         s.update(state="idle", task=None, ts=ts)
 
 
-def count_today(info, ts):
-    """Anfrage in die Tagessumme aufnehmen (setzt sich um Mitternacht zurück)."""
-    date = time.strftime("%Y-%m-%d", time.localtime(ts))
-    if date != today["date"]:
-        if date < today["date"]:
-            return
-        today.update(date=date, n=0, eur=0.0, unpriced=0, **{"in": 0, "out": 0})
-    tin = info.get("prompt") or (info["pp"][0] if "pp" in info else 0)
-    tout = info["gen"][0]
-    today["n"] += 1; today["in"] += tin; today["out"] += tout
-    price = price_of(info["model"])
-    if price:
-        info["eur"] = (tin * price[0] + tout * price[1]) / 1e6
-        today["eur"] += info["eur"]
+def request_tokens(info):
+    """Prompt-/Generierungstokens und Vollständigkeitsmerkmal einer Anfrage.
+
+    Progress-Zeilen liefern weiterhin bekannte Tokenwerte für einen Request,
+    dessen Ende oder finale Auswertung fehlt. Finale Eval-Werte haben Vorrang
+    vor anfänglichen Prompt-Werten und Progress-Werten. Nur `prompt`/`pp` und
+    `gen` gelten als vollständige Tokenangaben; Progress-Werte allein verändern
+    diesen Vollständigkeitsstatus nicht.
+    """
+    has_prompt = "prompt" in info or "pp" in info
+    if "pp" in info:
+        tin = info["pp"][0]
+    elif "prompt" in info:
+        tin = info["prompt"]
     else:
-        today["unpriced"] += 1
+        tin = info.get("pp_progress", 0)
+    tout = info["gen"][0] if "gen" in info else info.get("gen_progress", 0)
+    incomplete = bool(info.get("incomplete")) or not has_prompt or "gen" not in info
+    return tin, tout, incomplete
+
+
+def request_usage(info):
+    """Zähler und bekannten EUR-Gegenwert einer einzelnen Ollama-Anfrage."""
+    model = base_name(str(info.get("model") or "?"))
+    tin, tout, incomplete = request_tokens(info)
+    usage = common.empty_usage()
+    usage.update(n=1, **{"in": tin, "out": tout})
+    if model == "?":
+        usage["unknown"] = 1
+    price = price_of(model)
+    cost = None
+    # Fehlt eine Tokenangabe, ist auch der bekannte Teil nicht als voller
+    # API-Gegenwert ausweisbar. Die bekannten Tokens bleiben in der Statistik.
+    if price is not None and not incomplete:
+        cost = (tin * price[0] + tout * price[1]) / 1e6
+    if cost is None:
+        usage["unpriced"] = 1
+    else:
+        usage["eur"] = cost
+    if incomplete:
+        usage["incomplete"] = 1
+    return usage, cost
+
+
+def record_history(info, ts, date, usage=None, cost=None):
+    """Eine Anfrage in Tages-, Modell- und Gesamtsumme bilanzen."""
+    if usage is None:
+        usage, cost = request_usage(info)
+    if cost is not None:
+        info["eur"] = cost
+    model = base_name(str(info.get("model") or "?"))
+    buckets = (
+        history["total"],
+        history["models"].setdefault(model, common.empty_usage()),
+        history["days"].setdefault(date, common.empty_usage()),
+    )
+    for bucket in buckets:
+        common.add_usage(bucket, usage)
+    history["first"] = ts if history["first"] is None else min(history["first"], ts)
+    history["last"] = ts if history["last"] is None else max(history["last"], ts)
+
+
+def count_today(info, ts):
+    """Eine abgeschlossene Anfrage genau einmal in Tag und Historie bilanzieren."""
+    usage, cost = request_usage(info)
+    if cost is not None:
+        info["eur"] = cost
+    date = time.strftime("%Y-%m-%d", time.localtime(ts))
+    # Live- und Rückblick verwenden denselben Parser und denselben Pfad.
+    # Der Tageswert wird aus dem History-Tagesbucket abgeleitet, nicht separat
+    # um Mitternacht zurückgesetzt.
+    record_history(info, ts, date, usage=usage, cost=cost)
+    current_date = time.strftime("%Y-%m-%d")
+    if date == current_date:
+        today.clear()
+        today.update(history["days"][date])
+        today["date"] = date
+
+
+def _reset_history_parser():
+    """Den globalen Parser für eine isolierte vollständige Journalauswertung setzen."""
+    global slots, done, pending, request_serial, seen_completions, completed_at
+    global seen_lines, seen_line_order, today, runners, log_runners
+    global task_model, guess_model, assigned, _blob_names, _learned
+    global _last_poll, history, START, _history_offline
+    slots = {}
+    done = deque(maxlen=8)
+    pending = {}
+    request_serial = {}
+    seen_completions = set()
+    completed_at = {}
+    seen_lines = set()
+    seen_line_order = deque()
+    today = dict(blank_usage(), date=time.strftime("%Y-%m-%d"))
+    runners = []
+    log_runners = []
+    task_model = {}
+    guess_model = {}
+    assigned = {}
+    _blob_names = {}
+    _learned = {}
+    _last_poll = 0.0
+    history = {
+        "total": blank_usage(), "models": {}, "days": {},
+        "boot": common.boot_time(), "first": None, "last": None,
+        "journal_first": None, "journal_last": None, "errors": 0,
+    }
+    # Alle Journalzeilen sind historisch; dadurch werden keine /slots-Abfragen
+    # des laufenden Backends für die Langzeitstatistik verwendet.
+    START = float("inf")
+    _history_offline = True
+
+
+def collect_history():
+    """Das Ollama-Journal des aktuellen PGX-Boots zur Langzeitstatistik lesen.
+
+    Diese Funktion verändert den Parserzustand und ist für einen separaten
+    Prozess beziehungsweise einen one-shot Statistiklauf gedacht. Ältere Boots
+    werden nicht als aktuelle PGX-Laufzeit übernommen.
+    """
+    _reset_history_parser()
+    boot = common.boot_time()
+    history["boot"] = boot
+    _blob_names.update(blob_names(use_api=False))
+    _blob_names["_t"] = time.time()
+    command = ["journalctl", "-u", "ollama", "-o", "short-unix", "--no-pager"]
+    if boot is not None:
+        command += ["--since", f"@{boot}"]
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        for line in process.stdout:
+            match = RE_LINE.match(line)
+            if match and boot is not None and float(match.group(1)) < boot:
+                continue
+            try:
+                handle(line.rstrip("\n"))
+            except Exception:
+                history["errors"] += 1
+    finally:
+        process.stdout.close()
+        returncode = process.wait()
+    if returncode:
+        raise RuntimeError(f"journalctl endete mit Exit {returncode}")
+    # Auch Requests ohne Stop im gelesenen Journalabschnitt haben bekannte
+    # Tokenwerte. Sie werden als unvollständig übernommen, aber nicht bewertet.
+    for key in list(pending):
+        _finish_pending(key, history["journal_last"] or time.time())
+    return history
+
+
+def _history_main():
+    """JSON-Schnittstelle für die asynchrone Auswertung im Monitor."""
+    try:
+        result = collect_history()
+    except Exception as error:
+        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
+        return 1
+    print(json.dumps({"ok": True, "history": result}, ensure_ascii=False))
+    return 0
+
+
+class HistoryCollector:
+    """Ollama-Journal in einem separaten Prozess ohne Live-Parser auswerten."""
+
+    def __init__(self):
+        self.result = common.load_current_state("ollama-history")
+        self.fresh = False
+        self.error = None
+        self.process = None
+        self.thread = None
+        self.last_start = 0.0
+        self._lock = threading.Lock()
+
+    def current(self):
+        """Frisch gelesene Werte vor dem persistent gespeicherten Stand zeigen."""
+        if self.fresh:
+            return self.result
+        return common.load_current_state("ollama-history") or self.result
+
+    def start(self):
+        """Journal höchstens einmal pro Minute im Hintergrund aktualisieren."""
+        now = time.time()
+        if self.thread is not None and self.thread.is_alive():
+            return
+        if self.thread is not None and now - self.last_start < 60:
+            return
+        self.last_start = now
+        self.error = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            process = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--history"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            with self._lock:
+                self.process = process
+            output, error_output = process.communicate()
+            data = json.loads(output)
+            if process.returncode or not data.get("ok"):
+                raise RuntimeError(
+                    data.get("error") or error_output.strip()
+                    or f"History-Prozess Exit {process.returncode}"
+                )
+            self.result = data["history"]
+            self.fresh = True
+            common.save_state("ollama-history", self.result)
+            self.error = None
+        except Exception as error:
+            self.error = str(error)
+        finally:
+            with self._lock:
+                self.process = None
+
+    def close(self):
+        with self._lock:
+            process = self.process
+        if process is not None and process.poll() is None:
+            process.terminate()
+
+
+_history_collector = None
+
+
+def history_collector():
+    """Einen prozessweiten Collector für beide Backend-Ansichten bereitstellen."""
+    global _history_collector
+    if _history_collector is None:
+        _history_collector = HistoryCollector()
+    return _history_collector
 
 
 model_gb = 0.0  # Speicher der geladenen Modelle laut `ollama ps`
@@ -337,8 +758,15 @@ DONE_ROWS = 5
 W = 64  # Breite der Anzeige
 
 
-def render(model, error=None, notice=None):
+def render(
+    model, error=None, notice=None, ollama_history=None,
+    vllm_history=None, history_loading=False,
+):
     now = time.time()
+    if ollama_history is None:
+        ollama_history = history if not history_loading else {}
+    if vllm_history is None:
+        vllm_history = common.load_current_state("vllm-history")
     o = common.system_header(model, model_gb)
     prices = [f"{short(r['name'])} {p[0]:g}/{p[1]:g}" for r in runners if (p := price_of(r["name"]))]
     pl = f"API €/1M In/Out: {' · '.join(prices) if prices else 'nicht hinterlegt (PRICES)'}"
@@ -383,9 +811,13 @@ def render(model, error=None, notice=None):
         o.append("kein Modell geladen")
     o.append("─" * W)
     o.append(f"{BOLD}{'Σ':<16}{f'{active} aktiv':<8}{total3:>7.1f}{total:>7.1f}{RST}")
-    d = today if today["date"] == time.strftime("%Y-%m-%d") else {"n": 0, "in": 0, "out": 0, "eur": 0.0, "unpriced": 0}
+    current_date = time.strftime("%Y-%m-%d")
+    daily_history = ollama_history if isinstance(ollama_history, dict) else {}
+    days = daily_history.get("days") or {}
+    d = days.get(current_date, blank_usage())
     o.append(f"API-Gegenwert jetzt {CYN}{eur(eur_h):>9}/h{RST}   heute {tok(d['in'])} In · {tok(d['out'])} Out")
-    extra = f"  {YEL}{d['unpriced']} o. Preis{RST}" if d["unpriced"] else ""
+    notes = common.usage_notes(d)
+    extra = f"  {YEL}{notes}{RST}" if notes else ""
     o.append(f"API-Kosten heute    {CYN}{BOLD}{eur(d['eur']):>9}{RST}  {d['n']} Anfr.{extra}")
     o.append("")
 
@@ -395,15 +827,29 @@ def render(model, error=None, notice=None):
     rows = list(done)[:DONE_ROWS]
     for d in rows:
         pp = d.get("pp"); g = d.get("gen")
+        pp_tokens = pp[0] if pp else d.get("prompt", d.get("pp_progress"))
+        pp_rate = pp[1] if pp else None
+        gen_tokens = g[0] if g else d.get("gen_progress")
+        gen_rate = g[1] if g else None
         dr = f"{d['draft']*100:.0f}%" if "draft" in d else "–"
         o.append(f"{d['time']:<9}{short(d.get('model', '?')):<14}{d['slot']:<2}"
-                 f"{(pp[0] if pp else '–'):>6}{(f'{pp[1]:.0f}' if pp else '–'):>6}"
-                 f"{(g[0] if g else '–'):>6}{(f'{g[1]:.1f}' if g else '–'):>6}"
+                 f"{(pp_tokens if pp_tokens is not None else '–'):>6}"
+                 f"{(f'{pp_rate:.0f}' if pp_rate is not None else '–'):>6}"
+                 f"{(gen_tokens if gen_tokens is not None else '–'):>6}"
+                 f"{(f'{gen_rate:.1f}' if gen_rate is not None else '–'):>6}"
                  f"{dr:>5}"
                  f"{(eur(d['eur']) if 'eur' in d else '–'):>9}")
     for _ in range(DONE_ROWS - len(rows)):
         o.append(f"{'':<9}{'·':<14}{'·':<2}{'·':>6}{'·':>6}{'·':>6}{'·':>6}{'·':>5}{'·':>9}")
 
+    o.append("")
+    o.append(f"{BOLD}Kostenstatistik (aktueller PGX-Boot){RST}")
+    if history_loading:
+        o.append("Ollama-Journal wird für die PGX-Langzeitstatistik gelesen …")
+    else:
+        o.extend(common.history_summary(
+            ollama_history, vllm_history, details=True
+        ))
     # Dezent abgesetzt ganz unten: nur die zwei Wechsel-Tastenkombinationen.
     o.append("")
     o.append(common.control_hint())
@@ -423,13 +869,20 @@ class OllamaBackend:
         self.procs = []
         self.model = "?"
         self.last_model = 0.0
+        self.last_history_save = 0.0
         self.error = None
         self.reader_thread = None
+        self.ready = threading.Event()
         self.notice = None
 
     def start(self):
-        """Journal-Rückblick und Live-Follow starten."""
+        """Aktuellen Boot zurücklesen und anschließend Live-Follow starten."""
+        global START
+        _reset_history_parser()
+        _blob_names.update(blob_names(use_api=False))
+        _blob_names["_t"] = time.time()
         self.error = None
+        self.ready.clear()
 
         def jc(*args):
             return subprocess.Popen(
@@ -442,15 +895,43 @@ class OllamaBackend:
             )
 
         def reader():
+            global START, _history_offline
             try:
-                process = jc("--since", "yesterday", "--show-cursor")
+                boot = common.boot_time()
+                initial_args = ["--since", f"@{boot}"] if boot is not None else []
+                process = jc(*initial_args, "--show-cursor")
                 self.procs.append(process)
                 cursor = None
                 for line in process.stdout:
                     if line.startswith("-- cursor: "):
                         cursor = line[11:].strip()
                     else:
-                        self.lines.put(line)
+                        try:
+                            # Die Baseline wird direkt und vor dem Follow gelesen.
+                            # Dadurch können sich Baseline und Live-Werte nicht
+                            # durch einen zweiten Journallauf überschneiden.
+                            handle(line.rstrip("\n"))
+                        except Exception:
+                            history["errors"] += 1
+                if process.wait():
+                    raise RuntimeError("journalctl-Rückblick fehlgeschlagen")
+
+                # Für neue Runner reichen Manifeste und die im Journal gelernten
+                # Namen; keine laufende Ollama-API wird für die Historie nötig.
+                _blob_names.update(blob_names(use_api=False))
+                _blob_names["_t"] = time.time()
+                # Die Rückblickphase bleibt offline. Für laufende Runner darf
+                # danach wieder die Ollama-API zur Modellauflösung genutzt werden.
+                _history_offline = False
+                set_runners(find_runners())
+                poll_slots()
+                START = time.time()
+                self.ready.set()
+                try:
+                    common.save_state("ollama-history", history)
+                except OSError:
+                    pass
+
                 process = jc(
                     "-f",
                     *(["--after-cursor", cursor] if cursor else ["-n", "0"]),
@@ -460,19 +941,18 @@ class OllamaBackend:
                     self.lines.put(line)
             except Exception as error:
                 self.error = f"journalctl konnte nicht gestartet werden: {error}"
+                self.ready.set()
             finally:
                 self.lines.put(None)
 
         self.reader_thread = threading.Thread(target=reader, daemon=True)
         self.reader_thread.start()
-        set_runners(find_runners())
-        poll_slots()
         self.model = model_name()
         self.last_model = time.time()
 
     def poll(self):
         """Vorhandene Logzeilen verarbeiten und periodische Metadaten aktualisieren."""
-        if self.error:
+        if self.error or not self.ready.is_set():
             return
         # Pro Zyklus eine Obergrenze, damit ein sehr großes Log nicht endlos
         # alle Renderschleifen blockiert.
@@ -489,6 +969,12 @@ class OllamaBackend:
                 return
             handle(line.rstrip("\n"))
         now = time.time()
+        if now - self.last_history_save >= 5:
+            try:
+                common.save_state("ollama-history", history)
+            except OSError:
+                pass
+            self.last_history_save = now
         if now - self.last_model > 15:
             self.model = model_name()
             self.last_model = now
@@ -497,9 +983,19 @@ class OllamaBackend:
             poll_slots()
 
     def render(self):
-        render(self.model, self.error, self.notice)
+        ready = self.ready.is_set()
+        render(
+            self.model, self.error, self.notice,
+            ollama_history=history if ready else None,
+            vllm_history=common.load_current_state("vllm-history"),
+            history_loading=not ready,
+        )
 
     def close(self):
+        try:
+            common.save_state("ollama-history", history)
+        except OSError:
+            pass
         for process in self.procs:
             if process.poll() is None:
                 process.terminate()
@@ -507,3 +1003,9 @@ class OllamaBackend:
     @property
     def failed(self):
         return self.error is not None
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--history":
+        sys.exit(_history_main())
+    sys.exit("Verwendung: python3 llm_top_ollama.py --history")

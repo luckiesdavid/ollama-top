@@ -89,11 +89,25 @@ nur aggregierte `/metrics`-Werte; es werden keine Request- oder Slot-IDs erfunde
 Alle API-Gegenwerte werden in **EUR** angezeigt. Die bisherigen Referenzpreise
 wurden mit `1 USD = 0,85 EUR` umgerechnet. Für `nemochonk-nano` (Mistral 5 Nano)
 sind zusätzlich die Cache-Preise hinterlegt: Input `0,08925 €`, gecachtes Input
-`0,010625 €` und Output `0,255 €` pro Million Tokens. Bei vLLM werden die
-vorhandenen Token-Zähler seit vLLM-Start ausgewertet; dadurch erscheinen auch
-bereits verarbeitete Tokens in `API-Gegenwert seit Start`. Gecachte Prompt-Tokens
+`0,010625 €` und Output `0,255 €` pro Million Tokens. Gecachte Prompt-Tokens
 werden mit dem separaten Cache-Preis statt mit dem normalen Input-Preis berechnet.
-Die Stundenanzeige ist eine Momentaufnahme und benötigt zwei Metrik-Stichproben.
+
+**API-Gegenwert heute** und **API-Kosten heute** beziehen sich auf den aktuellen
+Kalendertag, nicht auf den Programm- oder Serverstart. Die Langzeitstatistik
+beschränkt sich auf den aktuellen PGX-Boot:
+
+- Ollama wertet das Journal seit dem Boot aus. Ältere Boots werden nicht
+  übernommen. Bekannte Tokens unvollständiger Requests bleiben in den Token-
+  Summen, erhalten aber keinen geschätzten EUR-Gegenwert.
+- vLLM speichert aggregierte `/metrics`-Snapshots im XDG-State. Die erste
+  Stichprobe ist nur eine Baseline; gezählt werden ausschließlich beobachtete,
+  nichtnegative Zähler-Deltas. Werte vor Monitorbeginn oder Serverstart sowie
+  Neustart-, fehlenden und Mitternachtsperioden werden nicht hochgerechnet.
+
+Deshalb ist **„bekannt gespart (Teilsumme)“** bewusst keine vollständige
+rekonstruierbare PGX-Gesamtsumme. Die Anzeige nennt Messzeiträume und Lücken;
+fehlende historische Zähler können aus dem aktuellen Server nicht ergänzt werden.
+Die Stundenanzeige bleibt eine Momentaufnahme und benötigt zwei Stichproben.
 
 ## Installation als Befehl
 
@@ -119,3 +133,23 @@ python3 -m unittest discover -s tests -v
 Voraussetzungen sind Python 3.8 oder neuer sowie das jeweilige Backend. Für
 Ollama werden Lesezugriff auf sein systemd-Journal und optional `nvidia-smi`
 benötigt; für vLLM wird die Prometheus-Schnittstelle `/metrics` benötigt.
+
+## llm-top – Verzeichnisstruktur
+
+Mit `llm-top` startest du den Monitor für Ollama und vLLM. Der Befehl `~/.local/bin/llm-top` verweist auf `~/projects/llm-top/llm-top.py`.
+
+Die folgenden Dateien sind in Git erfasst.
+
+```text
+~/projects/llm-top/
+├── .gitignore
+├── README.md
+├── llm-top.desktop
+├── llm-top.py
+├── llm-top.sh
+├── llm_top_common.py
+├── llm_top_ollama.py
+├── llm_top_vllm.py
+└── tests/
+    └── test_llm_top.py
+```

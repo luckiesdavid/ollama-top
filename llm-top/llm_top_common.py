@@ -486,39 +486,22 @@ def _period_gaps(history, dates=None):
     return result
 
 
-def _cost_row(label, usage, ollama_usage, vllm_usage,
-              ollama_available, vllm_available, *, prefix="", suffix="",
-              partial=False, gaps=0, unassigned_gaps=False):
-    """Eine kompakte Kostenzeile mit Gesamt- und Backend-Teilsummen."""
-    if ollama_available or vllm_available:
-        amount = eur(usage["eur"])
-    else:
-        amount = "…"
-    if partial and amount != "…":
-        # >= ist eine bekannte Untergrenze, kein geschätzter Fehlwert.
-        amount = "≥" + amount
-    ollama_text = eur(ollama_usage["eur"]) if ollama_available else "…"
-    vllm_text = eur(vllm_usage["eur"]) if vllm_available else "…"
-    detail = f"O {ollama_text} + v {vllm_text}"
-    if prefix:
-        detail = f"{prefix} · {detail}"
-    notes = [suffix] if suffix else []
-    if gaps:
-        notes.append(f"{gaps} Lücke" if gaps == 1 else f"{gaps} Lücken")
-    elif unassigned_gaps:
-        notes.append("Lücken möglich")
-    if notes:
-        detail += " · " + " · ".join(notes)
-    return f"{label:<19}{amount:>10}  {detail}"
+def _cost_amount(usage, available, partial):
+    """Einen EUR-Wert ohne Backend- oder Lückenberechnung formatieren."""
+    if not available:
+        return "…"
+    amount = eur(usage["eur"])
+    # >= ist eine bekannte Untergrenze, kein geschätzter Fehlwert.
+    return "≥" + amount if partial else amount
 
 
 def cost_summary(ollama_history=None, vllm_history=None, now=None):
-    """Drei gemeinsame EUR-Zeilen für Heute, ISO-Woche und Boot-Teilsumme.
+    """Eine gemeinsame EUR-Zeile für Heute, ISO-Woche und Boot-Teilsumme.
 
     Heute und Woche summieren nur tageweise zuordenbare Werte aus **beiden**
     Backends. ``gesamt`` verwendet die Gesamtteilsummen des aktuellen PGX-Boots.
     Mitternachts- und Messlücken werden nicht aufgeteilt oder hochgerechnet;
-    ``≥`` und ``Lücke`` machen die bekannte Untergrenze sichtbar.
+    ``≥`` macht die bekannte Untergrenze sichtbar.
     """
     now = time.time() if now is None else now
     today = dt.datetime.fromtimestamp(now).date()
@@ -526,6 +509,7 @@ def cost_summary(ollama_history=None, vllm_history=None, now=None):
     week_dates = {week_start + dt.timedelta(days=index) for index in range(7)}
     ollama_available = _history_available(ollama_history)
     vllm_available = _history_available(vllm_history, vllm_backend=True)
+    available = ollama_available or vllm_available
 
     def values(dates=None, total=False):
         if total:
@@ -553,7 +537,7 @@ def cost_summary(ollama_history=None, vllm_history=None, now=None):
         gaps += _period_gaps(vllm_history, dates)
         # Für eine einzelne Periode sind nur Tageslücken zuweisbar.
         # Bleiben globale vLLM-Lücken ohne Tageszuordnung, ist die Summe ebenso
-        # nur eine Untergrenze; die mögliche Lücke wird ohne erfundene Zahl genannt.
+        # nur eine Untergrenze; die mögliche Lücke wird nicht geschätzt.
         unassigned_gaps = (
             dates is not None and not gaps
             and (_coverage_gaps(ollama_history) + _coverage_gaps(vllm_history) > 0)
@@ -565,28 +549,22 @@ def cost_summary(ollama_history=None, vllm_history=None, now=None):
             not ollama_available or not vllm_available or bool(gaps)
             or bool(incomplete) or unassigned_gaps
         )
-        return usage, o_usage, v_usage, partial, gaps, unassigned_gaps
+        return usage, partial
 
-    lines = []
-    for label, dates, total, prefix, suffix in (
-        ("Kosten heute", {today}, False, "", ""),
-        ("Kosten diese Woche", week_dates, False, "Mo–So", ""),
+    parts = []
+    for label, dates, total in (
+        ("heute", {today}, False),
+        ("Woche", week_dates, False),
         # Die vorhandene Historie ist bewusst auf den aktuellen Boot begrenzt.
-        ("Kosten gesamt", None, True, "", "Teilsumme · Boot"),
+        ("gesamt", None, True),
     ):
-        usage, o_usage, v_usage, partial, gaps, unassigned_gaps = values(
-            dates, total
-        )
+        usage, partial = values(dates, total)
         if total:
             # Auch ohne erkennbare Messlücke ist dies nur die bekannte Boot-
             # Teilsumme, nie eine behauptete Vollständigkeit über frühere Boots.
             partial = True
-        lines.append(_cost_row(
-            label, usage, o_usage, v_usage, ollama_available, vllm_available,
-            prefix=prefix, suffix=suffix, partial=partial, gaps=gaps,
-            unassigned_gaps=unassigned_gaps,
-        ))
-    return lines
+        parts.append(f"{label} {_cost_amount(usage, available, partial)}")
+    return [" · ".join(parts)]
 
 
 def history_summary(ollama_history=None, vllm_history=None, details=False, now=None):

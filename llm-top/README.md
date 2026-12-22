@@ -92,10 +92,9 @@ sind zusätzlich die Cache-Preise hinterlegt: Input `0,08925 €`, gecachtes Inp
 `0,010625 €` und Output `0,255 €` pro Million Tokens. Gecachte Prompt-Tokens
 werden mit dem separaten Cache-Preis statt mit dem normalen Input-Preis berechnet.
 
-Beide Backend-Ansichten zeigen oben drei gemeinsame EUR-Zeilen:
-**Kosten heute**, **Kosten diese Woche** (Montag bis Sonntag) und
-**Kosten gesamt**. `O` und `v` zeigen die bekannten Ollama- beziehungsweise
-vLLM-Anteile; die erste Zahl summiert beide Backends.
+Beide Backend-Ansichten zeigen oben eine gemeinsame EUR-Zeile:
+`heute … · Woche … · gesamt …`. Die Woche umfasst Montag bis Sonntag; jede
+Zahl summiert die bekannten Werte beider Backends.
 
 - Ollama wertet das Journal seit dem aktuellen PGX-Boot aus. Ältere Boots werden
   nicht übernommen. Bekannte Tokens unvollständiger Requests bleiben in den Token-
@@ -105,10 +104,10 @@ vLLM-Anteile; die erste Zahl summiert beide Backends.
   nichtnegative Zähler-Deltas. Werte vor Monitorbeginn oder Serverstart sowie
   Neustart-, fehlenden und Mitternachtsperioden werden nicht hochgerechnet.
 
-**Kosten gesamt** ist deshalb die bekannte Teilsumme des aktuellen PGX-Boots, keine
-vollständige Summe über frühere Boots. `≥` und `Lücke(n)` kennzeichnen fehlende
-oder nicht bewertbare Werte; fehlende Perioden werden nicht geschätzt. Die
-Stundenanzeige bleibt eine Momentaufnahme und benötigt zwei Stichproben.
+**gesamt** ist deshalb die bekannte Teilsumme des aktuellen PGX-Boots, keine
+vollständige Summe über frühere Boots. `≥` kennzeichnet fehlende oder nicht
+bewertbare Werte; fehlende Perioden werden nicht geschätzt. Die Stundenanzeige
+bleibt eine Momentaufnahme und benötigt zwei Stichproben.
 
 ## Installation als Befehl
 
